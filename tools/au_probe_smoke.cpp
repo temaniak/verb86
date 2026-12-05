@@ -446,6 +446,7 @@ int exercise(const char* path, const char* input, const char* output, const char
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--factory-contract") return auditProgramMenu(argv[2], true);
         if (argc == 3 && std::string(argv[1]) == "--program-menu") return auditProgramMenu(argv[2]);
         if (argc == 4 || argc == 5) {
             const std::string_view mode(argv[1]);

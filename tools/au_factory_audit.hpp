@@ -191,7 +191,26 @@ int auditFactory(const char* binary, const char* input, const char* planPath,
     return 0;
 }
 
-int auditProgramMenu(const char* binary) {
+void printFactoryParameters(ProbeInstance& unit, unsigned position) {
+    std::array<AudioUnitParameterID, 256> ids{};
+    UInt32 bytes = sizeof(ids);
+    check(unit.getProperty(kAudioUnitProperty_ParameterList, ids.data(), &bytes), "Factory parameter IDs");
+    const auto count = bytes / sizeof(ids.front());
+    for (unsigned n = 0; n < count; ++n) {
+        const auto id = ids[n];
+        AudioUnitParameterInfo info{};
+        float value{};
+        bytes = sizeof(info);
+        check(unit.getProperty(kAudioUnitProperty_ParameterInfo, &info, &bytes, id), "Factory parameter metadata");
+        check(unit.getParameter(id, &value), "Factory value");
+        std::cout << "parameter\t" << position << '\t' << id << '\t' << info.name << '\t' << info.unit
+                  << '\t' << info.flags << '\t' << info.clumpID << '\t' << std::bit_cast<UInt32>(info.minValue)
+                  << '\t' << std::bit_cast<UInt32>(info.maxValue) << '\t' << std::bit_cast<UInt32>(info.defaultValue)
+                  << '\t' << std::bit_cast<UInt32>(value) << '\t' << parameterText(unit, id, nullptr) << '\n';
+    }
+}
+
+int auditProgramMenu(const char* binary, bool includeParameters = false) {
     ProbeInstance unit(factoryFor(binary, false), description(false), false);
     CFArrayRef names = nullptr, presets = nullptr;
     AudioUnitParameterInfo info{};
@@ -223,6 +242,7 @@ int auditProgramMenu(const char* binary) {
         CFRelease(current.presetName);
         if (!ok) throw std::runtime_error("Program selected a different factory slot");
         std::cout << i << '\t' << preset->presetNumber << '\t' << title << '\n';
+        if (includeParameters) printFactoryParameters(unit, i);
     }
     for (float v : {-1.0f, .5f, float(count), NAN})
         if (unit.setParameter(1,v) != kAudioUnitErr_InvalidParameterValue) throw std::runtime_error("Invalid Program accepted");

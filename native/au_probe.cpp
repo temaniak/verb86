@@ -5,6 +5,7 @@
 #ifdef LEX480_FACTORY_REVERBS
 #include "factory_reverbs.hpp"
 #include "preset_browser.hpp"
+#include "au_view_identity.hpp"
 #include <pthread.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
@@ -573,7 +574,7 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         const auto url = CFURLCreateFromFileSystemRepresentation(nullptr,
             reinterpret_cast<const UInt8*>(path.data()), path.size(), true);
         if (!url) return kAudio_MemFullError;
-        const auto viewClass = static_cast<CFStringRef>(CFRetain(CFSTR("Lex480PresetViewFactory")));
+        const auto viewClass = static_cast<CFStringRef>(CFRetain(CFSTR(LEX480_STRINGIFY(LEX480_VIEW_FACTORY))));
         return copyProperty(data, size, AudioUnitCocoaViewInfo{url, {viewClass}});
     }
     case kAudioUnitProperty_FactoryPresets: {

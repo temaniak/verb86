@@ -7,6 +7,7 @@
 
 #include "larc_parameters.hpp"
 #include "preset_browser.hpp"
+#include "au_view_identity.hpp"
 #include "rom_v410.hpp"
 
 #include <array>
@@ -804,11 +805,11 @@ private:
 
 } // namespace
 
-@interface Lex480JuceView : NSView
+@interface LEX480_NATIVE_VIEW : NSView
 - (instancetype)initWithAudioUnit:(AudioUnit)unit;
 @end
 
-@implementation Lex480JuceView {
+@implementation LEX480_NATIVE_VIEW {
     std::unique_ptr<juce::ScopedJuceInitialiser_GUI> _juce;
     std::unique_ptr<Editor> _editor;
 }
@@ -819,7 +820,7 @@ private:
     if (!self) return nil;
     self.postsFrameChangedNotifications = YES;
     _juce = std::make_unique<juce::ScopedJuceInitialiser_GUI>();
-    __weak Lex480JuceView* weakSelf = self;
+    __weak LEX480_NATIVE_VIEW* weakSelf = self;
     _editor = std::make_unique<Editor>(unit, [weakSelf](NSSize requested) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -868,14 +869,14 @@ private:
 
 @end
 
-@interface Lex480PresetViewFactory : NSObject <AUCocoaUIBase>
+@interface LEX480_VIEW_FACTORY : NSObject <AUCocoaUIBase>
 @end
 
-@implementation Lex480PresetViewFactory
+@implementation LEX480_VIEW_FACTORY
 - (unsigned)interfaceVersion { return 0; }
 - (NSString*)description { return @"480"; }
 - (NSView*)uiViewForAudioUnit:(AudioUnit)unit withSize:(NSSize)size {
     (void)size;
-    return [[Lex480JuceView alloc] initWithAudioUnit:unit];
+    return [[LEX480_NATIVE_VIEW alloc] initWithAudioUnit:unit];
 }
 @end
