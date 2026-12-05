@@ -1,0 +1,4 @@
+# case setting frames first-irq-zclk left-peak right-peak
+silence stock 96000 7665 0 0
+stereo-impulse stock 96000 7665 0x40 0x20
+predelay-edited-stereo-impulse edited 96000 7665 0x40 0x20

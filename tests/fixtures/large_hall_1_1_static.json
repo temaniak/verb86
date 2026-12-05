@@ -1,0 +1,19 @@
+{
+  "firmware": "4.10",
+  "preset": "1.1 Large Hall",
+  "sample_rate": 48000,
+  "z80_settle_passes": 128,
+  "predelay_frames": 1152,
+  "factory_parameter_words": "001e 00ff 0029 0005 000c 00be 007e 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0014 0006 001b 0063 0007",
+  "sha256": {
+    "hsp0-settled.wcs": "631e62e8755744c286afacb244ef2f3abdb30a5a9289e37ae18ffc2b951151c4",
+    "hsp1-settled.wcs": "70abd734ab83e7026ec183bc0dcc44f9d0f0bbfe2fd3866a051efd4237264355",
+    "hsp0-delay-settled.wcs": "7e7aa0b967d355127e4e3541bdb4c88816b12ec33687ebbb647e0dd5f60f5780",
+    "hsp1-delay-settled.wcs": "2f289bbcc9db8e3c129e712471a1350fa7b78b3c1376aedf3fa8cc98316d5dcf",
+    "prom-provenance.csv": "37fd1343b6193101c6e7fa2632e90c54cb3c6b45ffd57001efcf25beb2fbc90a",
+    "experimental-large-hall-left-impulse.wav": "cd6b27f712f8be8062fd4d861a1ac4836caac5382cd603628ec6bf99737829db",
+    "experimental-large-hall-right-impulse.wav": "46109042f409e4270603f8e041c0ccd8c55a0163e5dc3a72809d3637c61e4f7f",
+    "experimental-large-hall-predelay-edited-left-impulse.wav": "773aaf3abd2ffa9df4e8f1b2edac3f15341afbd2e25116ce8d43eb8b8b1373a2",
+    "experimental-large-hall-silence.wav": "af49089ff49f4ebe4e67e7ab4bfa3461454e312b948a91f153c48b3c5da2f4d8"
+  }
+}

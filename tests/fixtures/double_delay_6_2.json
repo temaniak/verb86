@@ -1,0 +1,35 @@
+{
+  "firmware": "4.10",
+  "preset": "6.2 Double Delay",
+  "variant": "baseline",
+  "sample_rate": 48000,
+  "frames": 32000,
+  "initial_prom_state": {"state": 0, "sc_latch_n": 0},
+  "factory_parameter_words": "0000 0000 00ff 00ff 005a 005a 0139 0181 0e16 1c2c 0000 0000 007c 007c 0045 0081 0000 00ff 003f 003f 0032",
+  "delay_edit": "Live Delay 1 L: 0139 -> 0159",
+  "stock_wcs_sha256": [
+    "2ab8475c3fc12f8b9ad0604ce85e757c2f7393ee076850b50b9068c31cc8d16a",
+    "b2340f0482b3568c18440b84d14521367f3455992df033919b0b15ef68739690"
+  ],
+  "edited_wcs_sha256": [
+    "c8e2bef0aea738ab9bd6d8cbcd001e51f851c50d63ef6d671797b5b705a05e2f",
+    "b2340f0482b3568c18440b84d14521367f3455992df033919b0b15ef68739690"
+  ],
+  "used_prom_rows": 78,
+  "used_prom_sha256": "e2634af0fa8c2721b70a0c48088ce2e68810d950ab186306fd04cc2a045919c2",
+  "primary_dac_frames": {
+    "short_left": [1253, 2506],
+    "short_left_edited": [1381, 2762],
+    "long_left": 14425,
+    "right": [1541, 3082, 28849],
+    "cross_right_from_left": [17219, 17347]
+  },
+  "wav_sha256": {
+    "experimental-delay-1-l-changed-left-impulse.wav": "9634415311e7d6fbd4f321429195dcf6089ce043ce23426871ec199e20c4923d",
+    "experimental-delay-1-l-changed-right-impulse.wav": "38cb84b290daaf9f26966355fc5a0092e1547367c1508f953e083ec4d3e2e76c",
+    "experimental-left-impulse.wav": "24c166290450257cdfaeb509877471c93b5a7f94e64728b49a9fa4091e37e192",
+    "experimental-right-impulse.wav": "cde7d539a486aa6c9431f9ccee9ae2cbb667f591696e13e5c8fda99177f54b9b",
+    "experimental-silence.wav": "8a2b9c86ef8a2a4f3d51b64ae8258783a620f2f5802763f7d14e5be9f02fde7f",
+    "experimental-stereo-impulse.wav": "1d43023790b74962dda1bdb85e3f3f04818d9e6ba966c4fd105881a0be84a0d3"
+  }
+}

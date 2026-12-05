@@ -1,0 +1,881 @@
+#import <AppKit/AppKit.h>
+#import <AudioToolbox/AUCocoaUIView.h>
+#import <AudioToolbox/AudioUnitUtilities.h>
+#import <QuartzCore/QuartzCore.h>
+
+#include <juce_gui_basics/juce_gui_basics.h>
+
+#include "larc_parameters.hpp"
+#include "preset_browser.hpp"
+#include "rom_v410.hpp"
+
+#include <array>
+#include <cstdlib>
+#include <utility>
+
+namespace {
+
+struct BrowserProgram { SInt32 number; unsigned key, algorithm; CFStringRef title; };
+struct BrowserBank { NSInteger number; CFStringRef title; std::span<const BrowserProgram> programs; };
+struct PageFader { AudioUnitParameterID id; const char* shortName; const char* actionTitle = nullptr; };
+using LarcPage = std::array<PageFader, 6>;
+struct BrowserLayout { unsigned algorithm; std::span<const LarcPage> pages; const char* name; };
+#include "factory-banks.inc"
+#include "factory-pages.inc"
+
+using juce::dontSendNotification;
+using juce::Justification;
+
+constexpr int panelWidth = 768, panelHeight = 512;
+constexpr std::array zooms{60, 75, 90, 100, 125};
+constexpr unsigned initialZoom = 1;
+constexpr std::array<unsigned, 2> dryIDs{32, 33};
+
+const juce::Colour paper{0xfff1ede6}, ink{0xff141614}, screen{0xff24352b};
+const juce::Colour rule{0xff62625b}, selectedKey{0xffd0cdc5};
+
+NSSize sizeAtZoom(unsigned index) {
+    return NSMakeSize(std::round(panelWidth * zooms[index] / 100.0),
+                      std::round(panelHeight * zooms[index] / 100.0));
+}
+
+juce::Font font(float size, bool bold = false, bool mono = false) {
+    return juce::Font(juce::FontOptions(mono ? juce::Font::getDefaultMonospacedFontName()
+                                             : juce::Font::getDefaultSansSerifFontName(),
+                                       size, bold ? juce::Font::bold : juce::Font::plain));
+}
+
+void setupLabel(juce::Label& label, juce::Font type, juce::Colour color, Justification alignment) {
+    label.setFont(type);
+    label.setColour(juce::Label::textColourId, color);
+    label.setJustificationType(alignment);
+    label.setBorderSize(juce::BorderSize<int>{0});
+    label.setInterceptsMouseClicks(false, false);
+}
+
+unsigned mixID(const BrowserLayout& layout) {
+    for (const auto& page : layout.pages)
+        for (const auto& fader : page)
+            if (fader.id != larc::invalid && larc::wetDryMix(larc::controls[fader.id])) return fader.id;
+    return larc::invalid;
+}
+
+int mixPercent(unsigned id, unsigned word) {
+    const char* label = larc::controls[id].labels[word];
+    return std::string_view(label) == "ALL EFFECTS" ? 100 : std::atoi(label);
+}
+
+double dryGain(unsigned id, unsigned word) {
+    return word == 0 ? 0.0 : std::pow(10.0, -std::strtod(larc::controls[id].labels[word] + 1, nullptr) / 20.0);
+}
+
+enum class Face { Key, Caption, Readout, ScreenLabel, ScreenKey, MenuRow };
+
+class PanelButton final : public juce::Button {
+public:
+    PanelButton() : Button("") {}
+
+    void style(Face nextFace, juce::Font nextFont) {
+        face = nextFace;
+        type = nextFont;
+    }
+
+private:
+    void paintButton(juce::Graphics& g, bool hover, bool down) override {
+        const auto bounds = getLocalBounds();
+        const bool outline = face == Face::Key || face == Face::ScreenKey;
+        const bool inScreen = face == Face::ScreenKey || face == Face::ScreenLabel;
+        auto textColor = (inScreen ? paper : ink).withMultipliedAlpha(isEnabled() ? 1.0f : .38f);
+        if (outline) {
+            const auto shape = bounds.toFloat().reduced(.6f);
+            auto fill = inScreen ? screen : getToggleState() ? selectedKey : paper;
+            if (isEnabled() && (hover || down)) fill = fill.interpolatedWith(rule, down ? .23f : .11f);
+            g.setColour(fill);
+            g.fillRoundedRectangle(shape, 3.0f);
+            g.setColour(textColor);
+            g.drawRoundedRectangle(shape, 3.0f, inScreen ? 1.7f : 1.0f);
+        }
+        if (face == Face::MenuRow && (hover || down || getToggleState())) {
+            g.setColour(selectedKey);
+            g.fillRoundedRectangle(bounds.toFloat().reduced(1.0f), 3.0f);
+        }
+        g.setColour(textColor);
+        g.setFont(type);
+        g.drawFittedText(getButtonText(), bounds.reduced(outline ? 4 : 1, 0),
+                         outline || face == Face::Readout ? Justification::centred : Justification::centredLeft,
+                         1, .6f);
+    }
+
+    Face face = Face::Key;
+    juce::Font type{juce::FontOptions{15.0f}};
+};
+
+class ProgramPicker final : public juce::Component {
+public:
+    ProgramPicker(std::function<void(const BrowserBank&)> preview, std::function<void(const BrowserProgram&)> choose)
+        : previewBank(std::move(preview)), chooseProgram(std::move(choose)) {
+        setName("Banks and Programs");
+        setWantsKeyboardFocus(true);
+        bankViewport.setViewedComponent(&bankList, false);
+        bankViewport.setScrollBarsShown(true, false);
+        addAndMakeVisible(bankViewport);
+        algorithms.style(Face::MenuRow, font(12, true));
+        algorithms.setButtonText("ALGORITHMS " + juce::String::fromUTF8("▾"));
+        algorithms.onClick = [this] { showAlgorithms(); };
+        addAndMakeVisible(algorithms);
+        for (unsigned i = 0; i < bankRows.size(); ++i) {
+            auto& row = bankRows[i];
+            row.style(Face::MenuRow, font(14, true));
+            row.setButtonText(juce::String::fromCFString(browserBanks[i].title));
+            row.onClick = [this, i] { selectBank(browserBanks[i]); previewBank(browserBanks[i]); };
+            bankList.addAndMakeVisible(row);
+        }
+        for (unsigned i = 0; i < programRows.size(); ++i) {
+            auto& row = programRows[i];
+            row.style(Face::MenuRow, font(14));
+            row.onClick = [this, i] {
+                if (!bank || i >= bank->programs.size()) return;
+                setVisible(false);
+                chooseProgram(bank->programs[i]);
+            };
+            addAndMakeVisible(row);
+        }
+    }
+
+    void show(const BrowserBank& initial, const BrowserProgram* sounding) {
+        current = sounding;
+        selectBank(initial);
+        setVisible(true);
+        toFront(true);
+        if (isShowing()) grabKeyboardFocus();
+    }
+
+private:
+    static constexpr int x = 43, y = 93, width = 412, height = 238;
+
+    void paint(juce::Graphics& g) override {
+        const juce::Rectangle<float> sheet{static_cast<float>(x), static_cast<float>(y),
+                                          static_cast<float>(width), static_cast<float>(height)};
+        g.setColour(paper);
+        g.fillRoundedRectangle(sheet, 3.0f);
+        g.setColour(rule);
+        g.drawRoundedRectangle(sheet, 3.0f, 1.0f);
+        g.fillRect(x + 169, y + 9, 1, height - 18);
+        g.setFont(font(13, true));
+        g.drawText("BANK", juce::Rectangle<int>{x + 7, y + 3, 150, 21}, Justification::centredLeft);
+        g.drawText("PROGRAM", juce::Rectangle<int>{x + 179, y + 3, width - 185, 21}, Justification::centredLeft);
+    }
+
+    void resized() override {
+        bankViewport.setBounds(x + 6, y + 25, 158, height - 31);
+        const auto bankWidth = bankViewport.getMaximumVisibleWidth();
+        bankList.setSize(bankWidth, static_cast<int>(bankRows.size()) * 20);
+        for (int i = 0; i < static_cast<int>(bankRows.size()); ++i)
+            bankRows[i].setBounds(0, i * 20, bankWidth, 20);
+        algorithms.setBounds(x + width - 122, y + 4, 115, 20);
+        for (int i = 0; i < static_cast<int>(programRows.size()); ++i)
+            programRows[i].setBounds(x + 178, y + 25 + i * 20, width - 184, 20);
+    }
+
+    void mouseDown(const juce::MouseEvent& event) override {
+        if (!juce::Rectangle<int>{x, y, width, height}.contains(event.getPosition())) setVisible(false);
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override {
+        if (!key.isKeyCode(juce::KeyPress::escapeKey)) return false;
+        setVisible(false);
+        return true;
+    }
+
+    void selectBank(const BrowserBank& selection) {
+        bank = &selection;
+        const auto selectedY = static_cast<int>(bank - browserBanks) * 20;
+        const auto viewY = bankViewport.getViewPositionY();
+        const auto viewHeight = bankViewport.getHeight();
+        if (selectedY < viewY || selectedY + 20 > viewY + viewHeight)
+            bankViewport.setViewPosition(0, selectedY);
+        for (unsigned i = 0; i < bankRows.size(); ++i)
+            bankRows[i].setToggleState(bank == &browserBanks[i], dontSendNotification);
+        for (unsigned i = 0; i < programRows.size(); ++i) {
+            auto& row = programRows[i];
+            row.setVisible(i < bank->programs.size());
+            if (i >= bank->programs.size()) continue;
+            const auto& entry = bank->programs[i];
+            row.setButtonText(juce::String::fromCFString(entry.title));
+            row.setToggleState(current == &entry, dontSendNotification);
+        }
+    }
+
+    void showAlgorithms() {
+        juce::PopupMenu menu;
+        for (const auto& layout : browserLayouts) {
+            juce::PopupMenu programs;
+            for (const auto& group : browserBanks)
+                for (const auto& entry : group.programs)
+                    if (entry.algorithm == layout.algorithm)
+                        programs.addItem(entry.number, juce::String::fromCFString(entry.title), true, current == &entry);
+            menu.addSubMenu(layout.name, programs);
+        }
+        const auto options = juce::PopupMenu::Options{}.withTargetComponent(&algorithms).withParentComponent(this);
+        menu.showMenuAsync(options, [safe = juce::Component::SafePointer<ProgramPicker>(this)](int result) {
+            if (safe == nullptr || result == 0) return;
+            for (const auto& group : browserBanks) {
+                const auto entry = std::find_if(group.programs.begin(), group.programs.end(),
+                                                [result](const auto& program) { return program.number == result; });
+                if (entry == group.programs.end()) continue;
+                safe->setVisible(false);
+                safe->chooseProgram(*entry);
+                return;
+            }
+        });
+    }
+
+    std::function<void(const BrowserBank&)> previewBank;
+    std::function<void(const BrowserProgram&)> chooseProgram;
+    const BrowserProgram* current = nullptr;
+    const BrowserBank* bank = nullptr;
+    juce::Component bankList;
+    juce::Viewport bankViewport;
+    PanelButton algorithms;
+    std::array<PanelButton, std::size(browserBanks)> bankRows;
+    std::array<PanelButton, 10> programRows;
+};
+
+class FaderLook final : public juce::LookAndFeel_V4 {
+public:
+    int getSliderThumbRadius(juce::Slider&) override { return 7; }
+
+    void drawLinearSlider(juce::Graphics& g, int x, int y, int width, int height,
+                          float position, float, float, juce::Slider::SliderStyle, juce::Slider& slider) override {
+        const float center = static_cast<float>(x) + static_cast<float>(width) / 2.0f;
+        g.setColour(ink.withAlpha(slider.isEnabled() ? .8f : .35f));
+        g.fillRoundedRectangle(center - 2.0f, static_cast<float>(y) - 6.0f,
+                               4.0f, static_cast<float>(height) + 12.0f, 1.0f);
+        const juce::Rectangle<float> cap{center - 19.0f, position - 6.0f, 38.0f, 12.0f};
+        g.setColour(paper);
+        g.fillRoundedRectangle(cap, 1.0f);
+        g.setColour(ink.withAlpha(slider.isEnabled() ? 1.0f : .4f));
+        g.drawRoundedRectangle(cap, 1.0f, 1.6f);
+    }
+};
+
+class Panel final : public juce::Component, private juce::MultiTimer {
+public:
+    Panel(AudioUnit au, juce::Component& host, std::function<void(NSSize)> resize)
+        : unit(au), viewport(host), requestSize(std::move(resize)),
+          picker([this](const BrowserBank& group) { browse = &group; refreshKeys(); },
+                 [this](const BrowserProgram& entry) { load(entry); }) {
+        const auto keyFont = font(22, true);
+        const auto controlFont = font(16, true);
+        const auto screenFont = font(25, true, true);
+        setName("480 LARC");
+        label(heading, "lex480-heading", "480", {32, 14, 80, 33}, font(29, true));
+        label(scaleText, "lex480-scale", "75%", {155, 20, 51, 22}, controlFont, Justification::centred);
+        label(mixText, "lex480-mix-label", "MIX", {340, 20, 42, 22}, controlFont, Justification::centred);
+        label(detail, "lex480-detail", "", {44, 96, 667, 28}, font(22, true, true), Justification::centredLeft, paper);
+        label(pageText, "lex480-page", "", {521, 70, 162, 28}, font(22, true, true), Justification::centred, paper);
+        label(keypadText, "lex480-keypad-label", "PROGRAM", {320, 169, 118, 29}, keyFont, Justification::centred);
+
+        button(smaller, "lex480-scale-down", juce::String::fromUTF8("−"), {122, 17, 29, 26}, Face::Key, controlFont, [this] { changeZoom(-1); });
+        button(bigger, "lex480-scale-up", "+", {210, 17, 29, 26}, Face::Key, controlFont, [this] { changeZoom(1); });
+        smaller.setTitle("Zoom Out");
+        bigger.setTitle("Zoom In");
+        button(romInput, "lex480-rom", "LOAD ROM", {251, 17, 81, 26}, Face::Key, font(14, true), [this] { chooseRom(); });
+        romInput.setTitle("Import Lexicon 480L V4.10 ROM");
+        button(drier, "lex480-drier", juce::String::fromUTF8("‹ DRY"), {389, 17, 67, 26}, Face::Key, controlFont, [this] { stepMix(-1); });
+        button(wet, "lex480-wet-percent", "", {463, 17, 104, 26}, Face::ScreenKey, controlFont, {});
+        wet.setInterceptsMouseClicks(false, false);
+        button(wetter, "lex480-wetter", juce::String::fromUTF8("WET ›"), {574, 17, 70, 26}, Face::Key, controlFont, [this] { stepMix(1); });
+        button(kill, "lex480-kill", "KILL DRY", {658, 17, 90, 26}, Face::Key, controlFont, [this] {
+            const UInt32 enabled = !state.killDry;
+            AudioUnitSetProperty(unit, lex480::killDryProperty, kAudioUnitScope_Global, 0, &enabled, sizeof(enabled));
+            refresh();
+        });
+
+        button(program, "lex480-program", "", {43, 60, 416, 32}, Face::ScreenLabel, screenFont, [this] { showPrograms(); });
+        program.setTitle("Bank and Program");
+        button(bank, "lex480-bank", "", {34, 147, 258, 66}, Face::Caption, font(25, true), [this] { showBanks(); });
+        bank.setTitle("Bank");
+        button(previous, "lex480-page-back", juce::String::fromUTF8("‹"), {471, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(-1); });
+        previous.setTitle("Previous Page");
+        button(next, "lex480-page-next", juce::String::fromUTF8("›"), {692, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(1); });
+        next.setTitle("Next Page");
+
+        for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
+            const auto digit = (i + 1) % 10;
+            button(keys[i], "lex480-digit-" + juce::String(digit), juce::String(digit),
+                   {446 + i % 5 * 61, 147 + i / 5 * 38, 54, 32}, Face::Key, keyFont,
+                   [this, digit] { loadDigit(static_cast<unsigned>(digit)); });
+        }
+        for (int i = 0; i < static_cast<int>(sliders.size()); ++i) {
+            const auto x = 33 + i * 122;
+            const auto suffix = juce::String(i);
+            const auto select = [this, i] { selectControl(i); };
+            button(names[i], "lex480-name-" + suffix, "", {x, 254, 96, 34}, Face::Key, keyFont, select);
+            button(values[i], "lex480-value-" + suffix, "", {x, 457, 96, 33}, Face::Readout, font(20, true, true), select);
+
+            auto& slider = sliders[i];
+            slider.setComponentID("lex480-fader-" + suffix);
+            slider.setSliderStyle(juce::Slider::LinearVertical);
+            slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+            slider.setLookAndFeel(&faderLook);
+            slider.onDragStart = [this, i] { drag = i; discardedDrag = -1; };
+            slider.onValueChange = [this, i] { changeFader(i); };
+            slider.onDragEnd = [this, i] {
+                if (discardedDrag == i) {
+                    discardedDrag = -1;
+                    updateControls();
+                } else if (drag == i) {
+                    drag = -1;
+                    changeFader(i);
+                }
+            };
+            slider.setBounds(x + 23, 298, 50, 152);
+            addAndMakeVisible(slider);
+        }
+        setSize(panelWidth, panelHeight);
+        picker.setBounds(getLocalBounds());
+        addChildComponent(picker);
+        refresh();
+    }
+
+    ~Panel() override {
+        watch(false);
+        for (auto& slider : sliders) slider.setLookAndFeel(nullptr);
+    }
+
+    void watch(bool attached) {
+        hosted = attached;
+        if (attached) {
+            refresh();
+            startTimer(Poll, 120);
+            startTimer(KeepAlive, 200);
+        } else {
+            stopTimer(Poll);
+            stopTimer(KeepAlive);
+            picker.setVisible(false);
+            cancelEdit();
+        }
+    }
+
+    void displayScale(float scale) {
+        scaleText.setText(juce::String(std::lround(100.0f * scale)) + "%", dontSendNotification);
+        smaller.setEnabled(zoom > 0);
+        bigger.setEnabled(zoom + 1 < zooms.size());
+    }
+
+private:
+    enum { Poll = 1, Edit, KeepAlive };
+
+    void label(juce::Label& component, const char* id, const char* title,
+               juce::Rectangle<int> bounds, juce::Font type,
+               Justification alignment = Justification::centredLeft, juce::Colour color = ink) {
+        component.setComponentID(id);
+        setupLabel(component, type, color, alignment);
+        component.setText(title, dontSendNotification);
+        component.setBounds(bounds);
+        addAndMakeVisible(component);
+    }
+
+    void button(PanelButton& component, const juce::String& id, const juce::String& title,
+                juce::Rectangle<int> bounds, Face face, juce::Font type, std::function<void()> action) {
+        component.setComponentID(id);
+        component.setButtonText(title);
+        component.style(face, type);
+        component.setBounds(bounds);
+        component.onClick = std::move(action);
+        addAndMakeVisible(component);
+    }
+
+    void paint(juce::Graphics& g) override {
+        g.fillAll(paper);
+        g.setColour(screen);
+        g.fillRoundedRectangle(24.0f, 52.0f, 720.0f, 81.0f, 3.0f);
+        g.setColour(rule);
+        g.drawRect(10, 10, 748, 492);
+        g.fillRect(11, 233, 746, 1);
+        g.fillRect(306, 151, 1, 63);
+    }
+
+    void timerCallback(int id) override {
+        if (id == Poll) refresh();
+        if (id == Edit) flushEdit();
+        // Cineol-X keeps Logic's remote AU view live with a minimal repaint.
+        if (id == KeepAlive && hosted && viewport.isVisible() && viewport.getPeer() != nullptr)
+            viewport.repaint(8, 8, 1, 1);
+    }
+
+    void changeZoom(int delta) {
+        const int index = static_cast<int>(zoom) + delta;
+        if (!juce::isPositiveAndBelow(index, static_cast<int>(zooms.size()))) return;
+        zoom = static_cast<unsigned>(index);
+        requestSize(sizeAtZoom(zoom));
+    }
+
+    void chooseRom() {
+        CFStringRef currentSource = nullptr;
+        UInt32 bytes = sizeof(currentSource);
+        AudioUnitGetProperty(unit, lex480::romSourceProperty, kAudioUnitScope_Global, 0, &currentSource, &bytes);
+        const auto initial = currentSource ? juce::String::fromCFString(currentSource) : juce::String{};
+        if (currentSource) CFRelease(currentSource);
+        auto folder = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+        if (juce::File::isAbsolutePath(initial)) {
+            const juce::File chosen{initial};
+            folder = chosen.isDirectory() ? chosen : chosen.getParentDirectory();
+        }
+        chooser = std::make_unique<juce::FileChooser>("Choose the 480L V4.10 ROM ZIP or a folder of ROMs", folder, "*.zip");
+        constexpr int options = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles |
+                                juce::FileBrowserComponent::canSelectDirectories;
+        chooser->launchAsync(options, [safe = juce::Component::SafePointer<Panel>(this)](const juce::FileChooser& result) {
+            if (safe == nullptr || result.getResults().isEmpty()) return;
+            const auto path = result.getResult().getFullPathName().toCFString();
+            if (path) {
+                AudioUnitSetProperty(safe->unit, lex480::romSourceProperty, kAudioUnitScope_Global, 0, &path, sizeof(path));
+                CFRelease(path);
+            }
+            safe->refresh();
+        });
+    }
+
+    void showPrograms() {
+        picker.show(*browse, current);
+    }
+
+    void showBanks() {
+        juce::PopupMenu menu;
+        for (const auto& group : browserBanks)
+            menu.addItem(static_cast<int>(group.number), juce::String::fromCFString(group.title), true, browse == &group);
+        const auto options = juce::PopupMenu::Options{}.withTargetComponent(&bank).withParentComponent(&viewport);
+        menu.showMenuAsync(options, [safe = juce::Component::SafePointer<Panel>(this)](int result) {
+            if (safe == nullptr || result == 0) return;
+            const auto group = std::find_if(std::begin(browserBanks), std::end(browserBanks),
+                                            [result](const auto& entry) { return entry.number == result; });
+            if (group == std::end(browserBanks)) return;
+            safe->browse = group;
+            safe->refreshKeys();
+        });
+    }
+
+    void refreshKeys() {
+        const auto title = juce::String::fromCFString(browse->title);
+        bank.setButtonText("BANK " + title.upToFirstOccurrenceOf(" ", false, false) + juce::String::fromUTF8(" · ") +
+                           title.fromFirstOccurrenceOf(" ", false, false));
+        for (unsigned i = 0; i < keys.size(); ++i) {
+            const auto digit = (i + 1) % 10;
+            const auto found = std::find_if(browse->programs.begin(), browse->programs.end(),
+                [digit](const auto& entry) { return entry.key == digit; });
+            keys[i].setEnabled(found != browse->programs.end());
+            keys[i].setToggleState(found != browse->programs.end() && current == &*found, dontSendNotification);
+        }
+    }
+
+    void load(const BrowserProgram& entry) {
+        cancelEdit();
+        const AUPreset preset{entry.number, entry.title};
+        if (AudioUnitSetProperty(unit, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &preset, sizeof(preset)))
+            detail.setText("PROGRAM LOAD FAILED", dontSendNotification);
+        else refresh();
+    }
+
+    void loadDigit(unsigned digit) {
+        for (const auto& entry : browse->programs)
+            if (entry.key == digit) { load(entry); return; }
+    }
+
+    bool sendWord(unsigned id, unsigned raw) {
+        const AudioUnitParameter parameter{unit, id, kAudioUnitScope_Global, 0};
+        return AUParameterSet(nullptr, this, &parameter, larc::auValue(id, raw), 0) == noErr;
+    }
+
+    int wetPercent() const {
+        const auto mix = mixID(*layout);
+        if (layout->algorithm != 3 && mix == larc::invalid) return 0;
+        if (state.killDry) return 100;
+        if (layout->algorithm == 3) {
+            const auto dry = std::max(dryGain(dryIDs[0], state.words[dryIDs[0]]),
+                                      dryGain(dryIDs[1], state.words[dryIDs[1]]));
+            return dry == 0.0 ? 100 : std::min(99, static_cast<int>(std::lround((1.0 - dry) * 100.0)));
+        }
+        return mixPercent(mix, state.words[mix]);
+    }
+
+    void stepMix(int direction) {
+        if (!layout || state.killDry) return;
+        const auto mix = mixID(*layout);
+        if (layout->algorithm != 3 && mix == larc::invalid) return;
+        const auto before = wetPercent();
+        const auto after = std::clamp(before + direction, 0, 100);
+        if (before == after) return;
+        if (layout->algorithm == 3) {
+            const auto loudest = std::max(dryGain(dryIDs[0], state.words[dryIDs[0]]),
+                                          dryGain(dryIDs[1], state.words[dryIDs[1]]));
+            for (auto id : dryIDs) {
+                const auto currentDry = state.words[id];
+                const auto target = (1 - after / 100.0) * (loudest ? dryGain(id, currentDry) / loudest : 1);
+                const auto last = larc::controls[id].last;
+                unsigned word = 0;
+                for (unsigned candidate = 1; candidate <= last; ++candidate)
+                    if (std::abs(dryGain(id, candidate) - target) < std::abs(dryGain(id, word) - target)) word = candidate;
+                if (target > 0 && word != 0 && word == currentDry)
+                    word = std::clamp(static_cast<int>(word) - direction, 0, static_cast<int>(last));
+                sendWord(id, word);
+            }
+        } else {
+            const auto last = static_cast<int>(larc::controls[mix].last);
+            for (int word = state.words[mix] + direction; word >= 0 && word <= last; word += direction) {
+                const auto percent = mixPercent(mix, static_cast<unsigned>(word));
+                if ((percent - before) * direction <= 0) continue;
+                sendWord(mix, percent == 100 ? last : (percent == 0 ? 0 : word));
+                break;
+            }
+        }
+        refresh();
+    }
+
+    void changePage(int delta) {
+        if (!layout) return;
+        cancelEdit();
+        const auto count = static_cast<int>(layout->pages.size());
+        page = (page + count + delta) % count;
+        configurePage();
+        refresh();
+    }
+
+    void configurePage() {
+        const auto& faders = layout->pages[page];
+        focus = 0;
+        detail.setText("", dontSendNotification);
+        pageText.setText("PAGE " + juce::String(page + 1) + " / " + juce::String(layout->pages.size()), dontSendNotification);
+        for (unsigned i = 0; i < faders.size(); ++i) {
+            const auto id = faders[i].id;
+            const bool available = id != larc::invalid;
+            names[i].setVisible(available || faders[i].actionTitle);
+            values[i].setVisible(available);
+            sliders[i].setVisible(available);
+            if (faders[i].actionTitle) {
+                names[i].setButtonText(faders[i].shortName);
+                names[i].setTitle(faders[i].actionTitle);
+            }
+            if (!available) continue;
+            const auto& control = larc::controls[id];
+            names[i].setButtonText(faders[i].shortName);
+            names[i].setTitle(control.name);
+            names[i].setEnabled(true);
+            sliders[i].setTitle(control.name);
+            values[i].setTitle(control.name);
+            AudioUnitParameterInfo info{};
+            UInt32 size = sizeof(info);
+            const bool extra = control.factoryOnlyLabel &&
+                !AudioUnitGetProperty(unit, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, id, &info, &size) &&
+                info.maxValue == control.last + 1;
+            sliders[i].setRange(0, control.last + extra, 1);
+        }
+    }
+
+    void selectControl(int index) {
+        if (!layout) return;
+        if (layout->pages[page][index].actionTitle) {
+            if (pending != larc::invalid) flushEdit();
+            lex480::EditorState snapshot{};
+            if (!readState(snapshot) || !samePreset(snapshot)) return;
+            const UInt32 pressed = 1;
+            AudioUnitSetProperty(unit, lex480::larcActionProperty, kAudioUnitScope_Global, 0,
+                                 &pressed, sizeof(pressed));
+        }
+        focus = index;
+        updateControls();
+    }
+
+    juce::String textFor(unsigned id, larc::DisplayContext context) const {
+        char buffer[32];
+        juce::String text = larc::label(id, state.words[id], context, buffer);
+        if (text.endsWith(" SEC")) return text.dropLastCharacters(4).fromLastOccurrenceOf(" ", false, false) + " s";
+        if (text.endsWith(" METERS")) return text.dropLastCharacters(7) + " m";
+        if (text.endsWith(" KHZ")) return text.dropLastCharacters(4) + " kHz";
+        if (text.endsWith(" MS")) return text.dropLastCharacters(3) + " ms";
+        if (larc::controls[id].unit == kAudioUnitParameterUnit_Milliseconds && !text.containsChar(' ')) return text + " ms";
+        return text;
+    }
+
+    bool readState(lex480::EditorState& snapshot) const {
+        UInt32 bytes = sizeof(snapshot);
+        return AudioUnitGetProperty(unit, lex480::editorStateProperty, kAudioUnitScope_Global, 0, &snapshot, &bytes) == noErr;
+    }
+
+    bool samePreset(const lex480::EditorState& snapshot) const {
+        return snapshot.preset == state.preset && snapshot.token == state.token;
+    }
+
+    void present(const lex480::EditorState& snapshot) {
+        const bool moved = !samePreset(snapshot);
+        state = snapshot;
+        if (!current || current->number != snapshot.preset) {
+            for (const auto& group : browserBanks) {
+                const auto pick = std::find_if(group.programs.begin(), group.programs.end(),
+                    [&snapshot](const auto& entry) { return entry.number == snapshot.preset; });
+                if (pick == group.programs.end()) continue;
+                current = &*pick;
+                browse = &group;
+                break;
+            }
+            if (!current) return;
+            for (const auto& entry : browserLayouts)
+                if (entry.algorithm == current->algorithm) { layout = &entry; break; }
+            page = 0;
+            program.setButtonText(juce::String::fromCFString(current->title) + juce::String::fromUTF8("  ▾"));
+            refreshKeys();
+        }
+        if (!layout) return;
+        if (moved || pageText.getText().isEmpty()) configurePage();
+        updateControls();
+    }
+
+    void refresh() {
+        lex480::EditorState snapshot{};
+        if (!readState(snapshot)) return;
+        if (drag >= 0) {
+            if (samePreset(snapshot) && state.killDry == snapshot.killDry) {
+                const auto id = layout->pages[page][drag].id;
+                snapshot.words[id] = state.words[id];
+            } else cancelEdit();
+        }
+        present(snapshot);
+    }
+
+    void updateControls() {
+        if (!layout) return;
+        const auto mix = mixID(*layout);
+        const bool hasMix = layout->algorithm == 3 || mix != larc::invalid;
+        const auto percent = wetPercent();
+        const bool killed = hasMix && state.killDry != 0;
+        const auto percentText = juce::String(percent) + "% WET";
+        wet.setButtonText(hasMix ? percentText : juce::String{});
+        kill.setEnabled(hasMix);
+        kill.setToggleState(killed, dontSendNotification);
+        drier.setEnabled(hasMix && !killed && percent > 0);
+        wetter.setEnabled(hasMix && !killed && percent < 100);
+        larc::DisplayContext context{state.words[larc::dco], state.words[larc::master], state.words[45]};
+#ifdef LEX480_EXTENDED_REVERBS
+        context.randomSize = state.words[larc::randomSizeID];
+        context.randomMode = state.words[larc::randomModeID];
+        context.ambienceSize = state.words[larc::ambienceSizeID];
+#endif
+#ifdef LEX480_PITCH_FADERS
+        if (layout->algorithm == 0x12) {
+            for (unsigned i = 0; i < std::size(larc::pitchIDs); ++i)
+                context.pitchWords[i] = state.words[larc::pitchIDs[i]];
+            context.pitchSteps = state.pitchSteps;
+        }
+#endif
+#ifdef LEX480_DOPPLER_FADERS
+        if (layout->algorithm == 0x0b) {
+            context.dopplerSpeed = state.words[larc::dopplerSpeedID];
+            context.dopplerTime = state.words[larc::dopplerTimeID];
+        }
+#endif
+#ifdef LEX480_MASTERING_LEVELS
+        const auto levels = larc::masteringLevel(layout->algorithm);
+        if (levels.coarse != larc::invalid) {
+            context.masteringCoarse = state.words[levels.coarse];
+            context.masteringFine = state.words[levels.fine];
+        }
+#endif
+        const auto& faders = layout->pages[page];
+        for (int i = 0; i < static_cast<int>(faders.size()); ++i) {
+            const auto id = faders[i].id;
+            if (faders[i].actionTitle) {
+                names[i].setEnabled(state.romReady != 0);
+                if (i == focus) detail.setText(juce::String(faders[i].actionTitle).toUpperCase(), dontSendNotification);
+            }
+            if (id == larc::invalid) continue;
+            const bool isDry = layout->algorithm == 3 && (id == dryIDs[0] || id == dryIDs[1]);
+            const bool overridden = killed && (id == mix || isDry);
+            const auto& c = larc::controls[id];
+            const auto raw = state.words[id];
+            const auto word = overridden ? (isDry ? 0 : c.last) : (raw == c.factoryOnlyWord ? c.last + 1 : raw);
+            sliders[i].setEnabled(!overridden);
+            sliders[i].setValue(word, dontSendNotification);
+            const auto value = id == mix ? percentText : overridden ? juce::String("CHAN OFF") : textFor(id, context);
+            values[i].setButtonText(value);
+            if (i == focus) detail.setText(juce::String(c.name).toUpperCase() + "  " + value, dontSendNotification);
+        }
+        using lex480::rom::Status;
+        const auto romStatus = static_cast<Status>(state.romStatus);
+        romInput.setButtonText(romStatus == Status::Loading ? "LOADING" : state.romReady ? "ROM 4.10" : "LOAD ROM");
+        romInput.setEnabled(romStatus != Status::Loading);
+        switch (romStatus) {
+        case Status::Loading: detail.setText("CHECKING ROM 4.10", dontSendNotification); break;
+        case Status::Missing: detail.setText("SELECT ORIGINAL 480L V4.10 ROM", dontSendNotification); break;
+        case Status::Invalid: detail.setText("V4.10 ROM1 TO ROM4 REQUIRED", dontSendNotification); break;
+        case Status::CacheError: detail.setText("480L PROGRAM CACHE UNAVAILABLE", dontSendNotification); break;
+        case Status::SaveError: detail.setText("COULD NOT SAVE ROM LOCATION", dontSendNotification); break;
+        case Status::Ready: break;
+        }
+    }
+
+    void cancelEdit() {
+        stopTimer(Edit);
+        pending = larc::invalid;
+        if (drag >= 0) discardedDrag = std::exchange(drag, -1);
+    }
+
+    void flushEdit() {
+        stopTimer(Edit);
+        const auto id = std::exchange(pending, larc::invalid);
+        if (id == larc::invalid) { updateControls(); return; }
+        lex480::EditorState snapshot{};
+        if (!readState(snapshot)) { cancelEdit(); return; }
+        if (!samePreset(snapshot)) cancelEdit();
+        else {
+            const auto raw = state.words[id];
+            if (snapshot.words[id] == raw || sendWord(id, raw)) snapshot.words[id] = raw;
+        }
+        present(snapshot);
+    }
+
+    void changeFader(int i) {
+        if (!layout || i == discardedDrag) { updateControls(); return; }
+        focus = i;
+        const auto id = layout->pages[page][i].id;
+        if (id == larc::invalid) return;
+        const auto& control = larc::controls[id];
+        const auto step = static_cast<unsigned>(std::lround(sliders[i].getValue()));
+        const auto raw = step > control.last ? control.factoryOnlyWord : step;
+        if (state.words[id] != raw) {
+            state.words[id] = static_cast<UInt16>(raw);
+            pending = id;
+        }
+        if (drag == i) {
+            updateControls();
+            if (pending != larc::invalid && !isTimerRunning(Edit)) startTimer(Edit, 16);
+        } else flushEdit();
+    }
+
+    AudioUnit unit;
+    juce::Component& viewport;
+    std::function<void(NSSize)> requestSize;
+    const BrowserBank* browse = &browserBanks[0];
+    const BrowserProgram* current = nullptr;
+    const BrowserLayout* layout = nullptr;
+    lex480::EditorState state{};
+    bool hosted = false;
+    int page = 0, focus = 0, drag = -1, discardedDrag = -1;
+    unsigned zoom = initialZoom, pending = larc::invalid;
+    FaderLook faderLook;
+    juce::Label heading, scaleText, mixText, detail, pageText, keypadText;
+    PanelButton smaller, bigger, romInput, drier, wet, wetter, kill, program, bank, previous, next;
+    std::array<PanelButton, 10> keys;
+    std::array<PanelButton, 6> names, values;
+    std::array<juce::Slider, 6> sliders;
+    ProgramPicker picker;
+    std::unique_ptr<juce::FileChooser> chooser;
+};
+
+class Editor final : public juce::Component {
+public:
+    Editor(AudioUnit unit, std::function<void(NSSize)> resize) : panel(unit, *this, std::move(resize)) {
+        setOpaque(true);
+        setWantsKeyboardFocus(false);
+        addAndMakeVisible(panel);
+        const auto size = sizeAtZoom(initialZoom);
+        setSize(static_cast<int>(size.width), static_cast<int>(size.height));
+    }
+
+    void watch(bool attached) {
+        panel.watch(attached);
+    }
+
+private:
+    void paint(juce::Graphics& g) override { g.fillAll(paper); }
+
+    void resized() override {
+        const auto width = static_cast<float>(getWidth());
+        const auto height = static_cast<float>(getHeight());
+        if (width <= 0.0f || height <= 0.0f) return;
+        const auto scale = std::min(width / panelWidth, height / panelHeight);
+        panel.setTransform(juce::AffineTransform::scale(scale).translated(
+            (width - panelWidth * scale) / 2.0f, (height - panelHeight * scale) / 2.0f));
+        panel.displayScale(scale);
+        repaint();
+    }
+
+    Panel panel;
+};
+
+} // namespace
+
+@interface Lex480JuceView : NSView
+- (instancetype)initWithAudioUnit:(AudioUnit)unit;
+@end
+
+@implementation Lex480JuceView {
+    std::unique_ptr<juce::ScopedJuceInitialiser_GUI> _juce;
+    std::unique_ptr<Editor> _editor;
+}
+
+- (instancetype)initWithAudioUnit:(AudioUnit)unit {
+    const auto size = sizeAtZoom(initialZoom);
+    self = [super initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
+    if (!self) return nil;
+    self.postsFrameChangedNotifications = YES;
+    _juce = std::make_unique<juce::ScopedJuceInitialiser_GUI>();
+    __weak Lex480JuceView* weakSelf = self;
+    _editor = std::make_unique<Editor>(unit, [weakSelf](NSSize requested) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [weakSelf setFrameSize:requested];
+        [CATransaction commit];
+    });
+    _editor->addToDesktop(0, (__bridge void*)self);
+    _editor->setVisible(true);
+    return self;
+}
+
+- (BOOL)isFlipped { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)clipsToBounds { return YES; }
+
+- (void)syncSize {
+    if (!_editor) return;
+    const auto extent = self.bounds.size;
+    _editor->setBounds(0, 0, static_cast<int>(std::lround(extent.width)), static_cast<int>(std::lround(extent.height)));
+}
+
+- (void)setFrame:(NSRect)frame {
+    [super setFrame:frame];
+    [self syncSize];
+}
+
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    [self syncSize];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (!_editor) return;
+    _editor->watch(self.window != nil);
+    if (self.window) [self.window setAcceptsMouseMovedEvents:YES];
+}
+
+- (void)dealloc {
+    if (_editor) {
+        _editor->watch(false);
+        _editor->removeFromDesktop();
+        _editor.reset();
+    }
+}
+
+@end
+
+@interface Lex480PresetViewFactory : NSObject <AUCocoaUIBase>
+@end
+
+@implementation Lex480PresetViewFactory
+- (unsigned)interfaceVersion { return 0; }
+- (NSString*)description { return @"480"; }
+- (NSView*)uiViewForAudioUnit:(AudioUnit)unit withSize:(NSSize)size {
+    (void)size;
+    return [[Lex480JuceView alloc] initWithAudioUnit:unit];
+}
+@end
