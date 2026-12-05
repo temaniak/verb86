@@ -1,6 +1,10 @@
 #include "rom_v410.hpp"
 
+#ifdef _WIN32
+#include <juce_cryptography/juce_cryptography.h>
+#else
 #include <CommonCrypto/CommonDigest.h>
+#endif
 #include <juce_core/juce_core.h>
 #include <algorithm>
 #include <span>
@@ -11,8 +15,13 @@ namespace {
 juce::File selectionFile() {
     const auto override = juce::SystemStats::getEnvironmentVariable("LEX480_ROM_SELECTION_FILE", {});
     if (juce::File::isAbsolutePath(override)) return juce::File(override);
+#ifdef _WIN32
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("Local DSP/480/rom-v410-source.txt");
+#else
     return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
         .getChildFile("Application Support/Local DSP/480/rom-v410-source.txt");
+#endif
 }
 
 juce::String string(std::string_view value) {
@@ -20,12 +29,16 @@ juce::String string(std::string_view value) {
 }
 
 bool verify(std::span<const std::uint8_t> bytes, std::string_view sha) {
+#ifdef _WIN32
+    return juce::SHA256(bytes.data(), bytes.size()).toHexString() == string(sha);
+#else
     std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
     CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
     constexpr char hex[] = "0123456789abcdef";
     for (std::size_t i = 0; i < digest.size(); ++i)
         if (sha[2 * i] != hex[digest[i] >> 4] || sha[2 * i + 1] != hex[digest[i] & 15]) return false;
     return true;
+#endif
 }
 
 bool readChip(juce::InputStream* stream, std::span<std::uint8_t> output, const Chip& chip) {

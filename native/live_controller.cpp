@@ -9,6 +9,12 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <memory>
 #include <stdexcept>
 #ifdef LEX480_HALL_RESET_PROBE
@@ -45,9 +51,18 @@ std::uint64_t nanosSince(Clock::time_point start) {
 }
 
 std::uint64_t threadNanos() {
+#ifdef _WIN32
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) return 0;
+    const auto ticks = [](FILETIME t) {
+        return (std::uint64_t{t.dwHighDateTime} << 32) | t.dwLowDateTime;
+    };
+    return (ticks(kernel) + ticks(user)) * 100;
+#else
     timespec stamp{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &stamp);
     return std::uint64_t{1000000000} * stamp.tv_sec + stamp.tv_nsec;
+#endif
 }
 
 int wcsIndex(unsigned address) {

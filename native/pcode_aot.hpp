@@ -1,4 +1,5 @@
 #pragma once
+#include "portable_bytes.hpp"
 
 #include "runtime_fault.hpp"
 
@@ -60,15 +61,15 @@ std::uint64_t get(const std::uint8_t* bytes) noexcept {
     } else if constexpr (Width == 2) {
         std::uint16_t out;
         std::memcpy(&out, bytes, 2);
-        return Little ? out : __builtin_bswap16(out);
+        return Little ? out : lex480::byteSwap(out);
     } else if constexpr (Width == 4) {
         std::uint32_t out;
         std::memcpy(&out, bytes, 4);
-        return Little ? out : __builtin_bswap32(out);
+        return Little ? out : lex480::byteSwap(out);
     } else if constexpr (Width == 8) {
         std::uint64_t out;
         std::memcpy(&out, bytes, 8);
-        return Little ? out : __builtin_bswap64(out);
+        return Little ? out : lex480::byteSwap(out);
     } else {
         std::uint64_t out = 0;
         for (unsigned i = 0; i < Width; ++i) out |= std::uint64_t{bytes[i]} << (8 * (Little ? i : Width - 1 - i));
@@ -82,14 +83,14 @@ void put(std::uint8_t* bytes, std::uint64_t data) noexcept {
         *bytes = static_cast<std::uint8_t>(data);
     } else if constexpr (Width == 2) {
         auto out = static_cast<std::uint16_t>(data);
-        if constexpr (!Little) out = __builtin_bswap16(out);
+        if constexpr (!Little) out = lex480::byteSwap(out);
         std::memcpy(bytes, &out, 2);
     } else if constexpr (Width == 4) {
         auto out = static_cast<std::uint32_t>(data);
-        if constexpr (!Little) out = __builtin_bswap32(out);
+        if constexpr (!Little) out = lex480::byteSwap(out);
         std::memcpy(bytes, &out, 4);
     } else if constexpr (Width == 8) {
-        const auto out = Little ? data : __builtin_bswap64(data);
+        const auto out = Little ? data : lex480::byteSwap(data);
         std::memcpy(bytes, &out, 8);
     } else {
         for (unsigned i = 0; i < Width; ++i)

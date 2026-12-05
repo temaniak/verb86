@@ -1,4 +1,5 @@
 #include "pcode_cpu.hpp"
+#include "portable_bytes.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -10,7 +11,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#ifdef _WIN32
+#include <juce_core/juce_core.h>
+#else
 #include <zlib.h>
+#endif
 #endif
 
 namespace lex480 {
@@ -46,17 +51,17 @@ std::uint64_t unpack(const std::uint8_t* p, unsigned width) {
     if (width == 2) {
         std::uint16_t x;
         std::memcpy(&x, p, sizeof(x));
-        return LE ? x : __builtin_bswap16(x);
+        return LE ? x : lex480::byteSwap(x);
     }
     if (width == 4) {
         std::uint32_t x;
         std::memcpy(&x, p, sizeof(x));
-        return LE ? x : __builtin_bswap32(x);
+        return LE ? x : lex480::byteSwap(x);
     }
     if (width == 8) {
         std::uint64_t x;
         std::memcpy(&x, p, sizeof(x));
-        return LE ? x : __builtin_bswap64(x);
+        return LE ? x : lex480::byteSwap(x);
     }
     std::uint64_t result = 0;
     for (unsigned i = 0; i < width; ++i)
@@ -70,14 +75,14 @@ void pack(std::uint8_t* p, unsigned width, std::uint64_t value) {
         *p = static_cast<std::uint8_t>(value);
     } else if (width == 2) {
         auto x = static_cast<std::uint16_t>(value);
-        if constexpr (!LE) x = __builtin_bswap16(x);
+        if constexpr (!LE) x = lex480::byteSwap(x);
         std::memcpy(p, &x, sizeof(x));
     } else if (width == 4) {
         auto x = static_cast<std::uint32_t>(value);
-        if constexpr (!LE) x = __builtin_bswap32(x);
+        if constexpr (!LE) x = lex480::byteSwap(x);
         std::memcpy(p, &x, sizeof(x));
     } else if (width == 8) {
-        auto x = LE ? value : __builtin_bswap64(value);
+        auto x = LE ? value : lex480::byteSwap(value);
         std::memcpy(p, &x, sizeof(x));
     } else {
         for (unsigned i = 0; i < width; ++i)
@@ -181,11 +186,21 @@ PreparedFile::PreparedFile(const std::filesystem::path& path, std::uint32_t mark
 #ifdef LEX480_EXTERNAL_ROM
     if (!input) {
         const auto gzipPath = path.string() + ".gz";
+#ifdef _WIN32
+        auto source = juce::File(juce::String(path.wstring().c_str()) + ".gz").createInputStream();
+        if (!source) throw std::runtime_error("Missing prepared file " + gzipPath);
+        juce::GZIPDecompressorInputStream zip(source.get(), false, juce::GZIPDecompressorInputStream::gzipFormat);
+#else
         const std::unique_ptr<gzFile_s, decltype(&gzclose)> zip(gzopen(gzipPath.c_str(), "rb"), gzclose);
         if (!zip) throw std::runtime_error("Missing prepared file " + gzipPath);
+#endif
         std::array<std::uint8_t, 64 * 1024> chunk;
         for (;;) {
+#ifdef _WIN32
+            const auto count = zip.read(chunk.data(), static_cast<int>(chunk.size()));
+#else
             const auto count = gzread(zip.get(), chunk.data(), static_cast<unsigned>(chunk.size()));
+#endif
             if (count < 0 || data.size() + static_cast<std::size_t>(count) > maxPreparedSize)
                 throw std::runtime_error("Invalid compressed prepared file " + gzipPath);
             if (!count) break;
