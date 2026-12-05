@@ -12,6 +12,9 @@ add_subdirectory("${LEX480_JUCE_SOURCE}" juce EXCLUDE_FROM_ALL)
 set(LEX480_GENERATED "" CACHE PATH "Full locally audited factory catalog and generated LARC tables")
 set(LEX480_RESOURCES "" CACHE PATH "Full locally prepared runtime resources")
 include(../native/factory_tables.cmake)
+if(NOT EXISTS "${LEX480_GENERATED}/factory-pages.inc")
+    message(FATAL_ERROR "The generated factory-pages.inc is required for the native LARC editor.")
+endif()
 if(NOT EXISTS "${LEX480_RESOURCES}/prepared-paths.txt")
     message(FATAL_ERROR "Set LEX480_RESOURCES to the full prepared resource directory")
 endif()
@@ -40,9 +43,11 @@ target_include_directories(Lex480Probe PRIVATE "${LEX480_NEUTRAL}" "${LEX480_GEN
 target_compile_definitions(Lex480Probe PUBLIC JUCE_FORCE_USE_LEGACY_PARAM_IDS=1)
 target_compile_definitions(Lex480Probe PRIVATE LEX480_PORTABLE_FACTORY LEX480_FACTORY_REVERBS
     LEX480_HALL_SIZE_CONTROL LEX480_EXTERNAL_ROM LEX480_EXTENDED_REVERBS)
-add_custom_command(TARGET Lex480Probe_VST3 POST_BUILD
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../tools/package_verb86_resources.py"
+if(NOT WIN32)
+    add_custom_command(TARGET Lex480Probe_VST3 POST_BUILD
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../tools/package_verb86_resources.py"
             "${LEX480_RESOURCES}" "$<TARGET_FILE_DIR:Lex480Probe_VST3>/../Resources" VERBATIM)
+endif()
 if(APPLE)
     add_custom_command(TARGET Lex480Probe_VST3 POST_BUILD
         COMMAND /usr/bin/codesign --force --sign - "$<TARGET_BUNDLE_DIR:Lex480Probe_VST3>" VERBATIM)

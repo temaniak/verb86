@@ -83,7 +83,15 @@ public:
         releaseResources();
         if (rate != 48000.0) return;
         const auto module = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
-        const auto resources = module.getParentDirectory().getParentDirectory().getChildFile("Resources");
+        auto resources = module.getParentDirectory().getParentDirectory().getChildFile("Resources");
+#if JUCE_WINDOWS
+        const auto override = juce::SystemStats::getEnvironmentVariable("VERB86_RESOURCES", {});
+        if (juce::File::isAbsolutePath(override))
+            resources = juce::File(override);
+        else if (!resources.getChildFile("prepared-paths.txt").existsAsFile())
+            resources = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                .getChildFile("NK Stuff/verb86/1.13.0/Resources");
+#endif
         try {
             if (!unit.bank.initialize(std::filesystem::u8path(resources.getFullPathName().toRawUTF8()), unit.boards,
                                       [this] { triggerAsyncUpdate(); })) {

@@ -162,6 +162,26 @@ void gui(juce::AudioPluginInstance& p) {
         require(p.hasEditor(), "Missing LARC editor");
         std::unique_ptr<juce::AudioProcessorEditor> view(p.createEditorAndMakeActive());
         require(view && view->getWidth() > 0 && view->getHeight() > 0, "Empty LARC editor");
+#if JUCE_WINDOWS
+        const int initialWidth = view->getWidth(), initialHeight = view->getHeight();
+        juce::DocumentWindow frame("verb86 internal LARC test", juce::Colours::black,
+                                   juce::DocumentWindow::closeButton);
+        frame.setUsingNativeTitleBar(true);
+        frame.setResizable(true, false);
+        frame.setContentNonOwned(view.get(), true);
+        frame.centreWithSize(initialWidth, initialHeight);
+        frame.setVisible(true);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
+        require(view->isShowing() && view->getPeer(), "LARC editor lost its native window");
+        const auto scale = view->getPeer()->getPlatformScaleFactor();
+        frame.setSize(frame.getWidth() + 128, frame.getHeight() + 72);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
+        require(view->isShowing() && view->getWidth() >= initialWidth && view->getHeight() >= initialHeight,
+                "Invalid LARC dimensions after resize");
+        std::cout << "windows-window-scale\t" << scale << "\t" << view->getWidth() << 'x' << view->getHeight() << '\n';
+        frame.setVisible(false);
+        frame.clearContentComponent();
+#endif
         std::cout << "editor\t" << p.getProgramName(index) << '\t' << view->getWidth() << 'x' << view->getHeight() << '\n';
     }
     p.releaseResources();

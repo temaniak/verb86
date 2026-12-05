@@ -39,3 +39,9 @@ On Windows use PowerShell with a locally accessible AU reference report and the 
 ```powershell
 .\windows\Test-Verb86.ps1 -Build $build -Rom $rom -ReferenceAudit $referenceAudit
 ```
+
+Windows builds keep prepared resources outside the VST3 bundle. Put the matching
+full prepared resource tree in the current user's application-data directory
+under NK Stuff/verb86/1.13.0/Resources, or use an absolute VERB86_RESOURCES
+override when running the host. Include factory-pages.inc along with the other
+locally generated includes. Load your own verified V4.10 ROM in the editor.
