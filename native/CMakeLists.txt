@@ -13,13 +13,14 @@ set(CMAKE_OBJCXX_EXTENSIONS OFF)
 set(JUCE_MODULES_ONLY ON CACHE BOOL "Use JUCE's module targets" FORCE)
 add_subdirectory("${LEX480_JUCE_SOURCE}" juce EXCLUDE_FROM_ALL)
 find_package(ZLIB REQUIRED)
+include(factory_tables.cmake)
 
 add_library(Lexicon480LProbe MODULE
-    au_probe.cpp hsp.cpp pcode_cpu.cpp live_controller.cpp preset_browser.mm rom_v410.cpp
+    au_probe.cpp hsp.cpp pcode_cpu.cpp live_controller.cpp preset_browser.mm larc_editor.cpp rom_v410.cpp
     "${LEX480_STAGE}/host-specializations.cpp"
     "${LEX480_STAGE}/z80-specializations.cpp")
 target_include_directories(Lexicon480LProbe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${LEX480_GENERATED}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
+    "${LEX480_GENERATED}" "${LEX480_NEUTRAL}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
 target_compile_definitions(Lexicon480LProbe PRIVATE
     LEX480_HALL_SIZE_CONTROL LEX480_FACTORY_REVERBS LEX480_PRECOMPILED_HOST
     LEX480_PRECOMPILED_Z80 LEX480_HALL_RESET_PROBE LEX480_HALL_PAGE_SEAM LEX480_EXTERNAL_ROM

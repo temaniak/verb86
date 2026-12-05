@@ -1,19 +1,54 @@
 param(
-    [switch]$Gui, [string]$Build = "$PSScriptRoot/../build-verb86",
-    [string]$Fixtures = "$PSScriptRoot/../analysis/local/windows-fixtures"
+    [string]$Build = "$PSScriptRoot/../build-verb86",
+    [Parameter(Mandatory)][string]$Rom,
+    [Parameter(Mandatory)][string]$ReferenceAudit,
+    [string]$Fixture
 )
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path -LiteralPath $Fixtures).Path
-$env:LEX480_WIN_PREPARED = $root
-$env:LEX480_WIN_ROM = Join-Path $root '480L-v410.zip'
-$env:LEX480_WIN_HALL = Join-Path $root 'prepared/1.1'
-$env:LEX480_WIN_DELAY = Join-Path $root 'prepared/6.2'
-foreach ($item in @($env:LEX480_WIN_ROM,$env:LEX480_WIN_HALL,$env:LEX480_WIN_DELAY,(Join-Path $root 'experimental-proms.bin'))) {
-    if (!(Test-Path -LiteralPath $item)) { throw "Missing local test input: $item" }
+$root = (Resolve-Path -LiteralPath $Build).Path
+$report = Get-Content -Raw -LiteralPath $ReferenceAudit | ConvertFrom-Json
+if ($report.passed -ne $report.catalog_count -or $report.catalog_count -le 0) { throw "Incomplete AU baseline" }
+$hostDir = Join-Path $root 'Lex480Vst3Host_artefacts/Release'
+$hostExe = @('Lex480Vst3Host.exe','Lex480 VST3 Test Host.exe') | ForEach-Object { Join-Path $hostDir $_ } |
+    Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$plugin = Join-Path $root 'Lex480Probe_artefacts/Release/VST3/verb86.vst3'
+if (!$hostExe -or !(Test-Path -LiteralPath $plugin)) { throw "Missing full VST3 or test host in $root" }
+
+$work = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString()))
+$oldSelection = $env:LEX480_ROM_SELECTION_FILE
+try {
+    $env:LEX480_ROM_SELECTION_FILE = Join-Path $work.FullName 'rom-source.txt'
+    [IO.File]::WriteAllText($env:LEX480_ROM_SELECTION_FILE, (Resolve-Path -LiteralPath $Rom).Path)
+    if (!$Fixture) {
+        $Fixture = Join-Path $work.FullName 'test-input.bin'
+        & python "$PSScriptRoot/../tools/verb86_fixture.py" $Fixture
+        if ($LASTEXITCODE) { throw "Could not generate the reference stimulus" }
+    }
+    $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Fixture).Path)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $actual = [BitConverter]::ToString($hash.ComputeHash($bytes, 8, $bytes.Length-8)).Replace('-','') }
+    finally { $hash.Dispose() }
+    if ($actual -ne $report.stimulus_sha256) { throw "Input differs from the AU reference stimulus" }
+    $menu = @(& $hostExe $plugin --menu)
+    if ($LASTEXITCODE -or $menu[0] -ne "programs`t$($report.catalog_count)") { throw "Wrong VST3 program count" }
+    $pcm = Join-Path $work.FullName 'output.pcm'
+    foreach ($p in $report.programs) {
+        if ($menu[1+$p.program] -cne "program`t$($p.program)`t$($p.slot) $($p.name)") {
+            throw "Factory catalog mismatch at $($p.slot)"
+        }
+        $action = if ($p.algorithm -eq 11) { 73728 } else { -1 }
+        & $hostExe $plugin --render $p.program $Fixture $pcm $report.block $action
+        if ($LASTEXITCODE -or (Get-FileHash -Algorithm SHA256 -LiteralPath $pcm).Hash -ne $p.reference_sha256) {
+            throw "VST3 PCM mismatch at $($p.slot)"
+        }
+    }
+    & $hostExe $plugin --state
+    if ($LASTEXITCODE) { throw "VST3 session recall failed" }
+    & $hostExe $plugin --gui
+    if ($LASTEXITCODE) { throw "VST3 editor failed" }
+    Write-Output "$($report.catalog_count) factory VST3 programs matched the AU baseline"
 }
-$out = (Resolve-Path -LiteralPath $Build).Path
-$hostExe = Join-Path $out 'Lex480Vst3Host_artefacts/Release/Lex480Vst3Host.exe'
-$plugin = Join-Path $out 'Lex480Probe_artefacts/Release/VST3/verb86.vst3'
-if (!(Test-Path -LiteralPath $hostExe) -or !(Test-Path -LiteralPath $plugin)) { throw "Missing test host or VST3 under $out" }
-if ($Gui) { & $hostExe $plugin --gui } else { & $hostExe $plugin }
-exit $LASTEXITCODE
+finally {
+    $env:LEX480_ROM_SELECTION_FILE = $oldSelection
+    Remove-Item -LiteralPath $work.FullName -Recurse -Force
+}

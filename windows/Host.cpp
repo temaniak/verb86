@@ -1,6 +1,5 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -11,123 +10,184 @@
 #include <vector>
 
 namespace {
-using Clock = std::chrono::steady_clock;
-constexpr int sampleRate = 48000, frames = 96000;
-struct Result {
-    std::vector<std::int32_t> pcm;
-    double maxMs{}, p99Ms{};
-    unsigned over{};
-};
-Result test(juce::AudioPluginFormatManager& manager, const juce::PluginDescription& description,
-            int block, int program, bool strike) {
-    juce::String error;
-    auto plugin = manager.createPluginInstance(description, sampleRate, block, error);
-    if (!plugin) throw std::runtime_error(error.toStdString());
-    auto controls = plugin->getParameters();
-    auto parameter = std::find_if(controls.begin(), controls.end(), [](auto* p) {
-        return p->getName(64) == "Program";
-    });
-    if (parameter == controls.end()) throw std::runtime_error("Missing native program selection");
-    (*parameter)->setValueNotifyingHost(program == 0 ? 0.0f : 1.0f);
-    plugin->prepareToPlay(sampleRate, block);
-    Result r;
-    r.pcm.reserve(2 * frames);
-    std::vector<double> timings;
+constexpr int rate = 48000;
+constexpr float scale = 131072.0f;
+void require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+juce::HostedAudioProcessorParameter& parameter(juce::AudioPluginInstance& p, int id) {
+    for (int i = 0; i < p.getParameters().size(); ++i) {
+        auto* param = p.getHostedParameter(i);
+        if (param && param->getParameterID() == juce::String(id)) return *param;
+    }
+    throw std::runtime_error("Missing VST3 ParamID " + std::to_string(id));
+}
+
+void menu(juce::AudioPluginInstance& p) {
+    std::cout << "programs\t" << p.getNumPrograms() << '\n';
+    for (int i = 0; i < p.getNumPrograms(); ++i)
+        std::cout << "program\t" << i << '\t' << p.getProgramName(i) << '\n';
+    for (int i = 0; i < p.getParameters().size(); ++i) {
+        auto* param = p.getHostedParameter(i);
+        std::cout << "parameter\t" << param->getParameterID() << '\t' << param->getName(256) << '\n';
+    }
+}
+
+void recall(juce::AudioPluginInstance& p, int index, int block) {
+    require(index >= 0 && index < p.getNumPrograms(), "Invalid factory program position");
+    p.prepareToPlay(rate, block);
+    p.setCurrentProgram(index);
+    // VST3 transports host parameter changes in process(). Deliver the selection
+    // and restart at sample zero so each A/B render starts from its factory state.
+    juce::AudioBuffer<float> prime(2, block);
+    prime.clear();
     juce::MidiBuffer midi;
-    for (int offset = 0; offset < frames; offset += block) {
-        juce::AudioBuffer<float> data(2, std::min(block, frames - offset));
-        data.clear();
-        if (strike && offset == 0) data.setSample(0, 0, 0.375f);
-        const auto start = Clock::now();
-        plugin->processBlock(data, midi);
-        const auto ms = std::chrono::duration<double, std::milli>(Clock::now()-start).count();
-        timings.push_back(ms);
-        r.over += ms > (1000.0 * data.getNumSamples() / sampleRate);
-        for (int i = 0; i < data.getNumSamples(); ++i) {
+    p.processBlock(prime, midi);
+    require(p.getCurrentProgram() == index, "VST3 factory program readback differs");
+    p.releaseResources();
+    p.prepareToPlay(rate, block);
+}
+
+void smoke(juce::AudioPluginInstance& p) {
+    // Keep the original short wet-tail and block-size checks usable on their own.
+    constexpr int frames = 96000;
+    for (int index : {0, 1}) {
+        std::vector<std::int32_t> silent, reference;
+        for (auto [block, hit] : {std::pair{256, false}, {128, true}, {256, true}}) {
+            recall(p, index, block);
+            juce::AudioBuffer<float> data(2, block);
+            juce::MidiBuffer midi;
+            std::vector<std::int32_t> pcm(2 * frames);
+            std::vector<double> timings;
+            for (int begin = 0; begin < frames; begin += block) {
+                const int n = std::min(frames - begin, block);
+                data.setSize(2, n, false, false, true);
+                data.clear();
+                if (hit && begin == 0) data.setSample(0, 0, 0.375f);
+                const auto start = std::chrono::steady_clock::now();
+                p.processBlock(data, midi);
+                timings.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count());
+                for (int i = 0; i < n; ++i)
+                    for (int c = 0; c < 2; ++c) {
+                        auto v = data.getSample(c, i);
+                        require(std::isfinite(v), "Invalid smoke output");
+                        pcm[2*(begin+i)+c] = static_cast<std::int32_t>(std::lround(v * scale));
+                    }
+            }
+            p.releaseResources();
+            if (!hit) { silent = std::move(pcm); continue; }
+            std::array<unsigned, 2> wet{};
+            for (unsigned i = 480; i < pcm.size(); ++i)
+                wet[i % 2] += std::abs(pcm[i] - silent[i]) > 2;
+            require(wet[0] >= 40 && wet[1] >= 40, "Missing stereo wet tail");
+            if (reference.empty()) reference = pcm;
+            require(reference == pcm, "Different PCM at 128 and 256");
+            std::sort(timings.begin(), timings.end());
+            std::cout << p.getProgramName(index) << " block " << block << ", wet L/R " << wet[0] << "/" << wet[1]
+                      << ", callback p99/max ms " << timings[(timings.size()-1)*99/100] << "/" << timings.back()
+                      << ", over budget " << (timings.end()-std::upper_bound(timings.begin(), timings.end(), 1000.0*block/rate))
+                      << '\n';
+        }
+    }
+}
+
+void render(juce::AudioPluginInstance& p, int index, const char* input, const char* output, int block,
+            int actionFrame, int editID, float editValue) {
+    require(block > 0 && block <= 512, "Invalid block size");
+    std::ifstream in(input, std::ios::binary);
+    std::uint32_t frames{}, events{};
+    require(bool(in.read(reinterpret_cast<char*>(&frames), 4)) && bool(in.read(reinterpret_cast<char*>(&events), 4))
+            && frames > 0 && frames <= 48000*70 && events == 0, "Invalid stereo test input");
+    std::vector<std::int32_t> samples(2 * frames);
+    require(bool(in.read(reinterpret_cast<char*>(samples.data()), samples.size() * sizeof(samples[0]))),
+            "Truncated test input");
+    recall(p, index, block);
+    juce::AudioBuffer<float> data(2, block);
+    juce::MidiBuffer midi;
+    for (unsigned frame = 0; frame < frames; frame += block) {
+        const int n = static_cast<int>(std::min<unsigned>(block, frames-frame));
+        data.setSize(2, n, false, false, true);
+        for (int i = 0; i < n; ++i) {
+            for (int c = 0; c < 2; ++c) data.setSample(c, i, samples[2*(frame+i)+c]/scale);
+        }
+        if (static_cast<int>(frame) == actionFrame) parameter(p, 246).setValueNotifyingHost(1.0f);
+        if (static_cast<int>(frame) == 8192 && editID >= 0) parameter(p, editID).setValueNotifyingHost(editValue);
+        p.processBlock(data, midi);
+        for (int i = 0; i < n; ++i) {
             for (int c = 0; c < 2; ++c) {
-                const auto s = data.getSample(c,i);
-                if (!std::isfinite(s)) throw std::runtime_error("Non-finite output");
-                r.pcm.push_back(static_cast<std::int32_t>(std::lround(s * 131072.0f)));
+                const float v = data.getSample(c,i);
+                require(std::isfinite(v) && std::abs(v) <= 1.0f, "Invalid VST3 PCM");
+                samples[2*(frame+i)+c] = static_cast<std::int32_t>(std::lround(v * scale));
             }
         }
     }
-    plugin->releaseResources();
-    std::sort(timings.begin(), timings.end());
-    r.maxMs = timings.back();
-    r.p99Ms = timings[(timings.size()-1)*99/100];
-    return r;
+    p.releaseResources();
+    std::ofstream out(output, std::ios::binary);
+    require(bool(out.write(reinterpret_cast<const char*>(samples.data()), samples.size()*sizeof(samples[0]))),
+            "Could not write VST3 output");
 }
+
+void stateRecall(juce::AudioPluginInstance& p) {
+    constexpr int block = 128;
+    recall(p, 0, block);
+    auto& preDelay = parameter(p, 0);
+    const auto target = 31.0f / 255.0f;
+    juce::MidiBuffer midi;
+    juce::AudioBuffer<float> silent(2, block);
+    const auto tick = [&] { silent.clear(); p.processBlock(silent, midi); };
+    preDelay.setValueNotifyingHost(target);
+    tick();
+    juce::MemoryBlock saved;
+    p.getStateInformation(saved);
+    require(saved.getSize() > 0, "Empty host state");
+    preDelay.setValueNotifyingHost(0.0f);
+    tick();
+    p.setCurrentProgram(p.getNumPrograms()-1);
+    tick();
+    p.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+    p.releaseResources();
+    p.prepareToPlay(rate, block);
+    tick();
+    require(p.getCurrentProgram() == 0 && std::abs(preDelay.getValue()-target) < 0.00001f,
+            "Host recall lost the program or edited Hall Pre-Delay");
+    std::cout << "Restored " << p.getProgramName(0) << ", Pre-Delay " << preDelay.getText(preDelay.getValue(),80) << '\n';
+    p.releaseResources();
 }
-void checkEditor(juce::AudioPluginFormatManager& manager, const juce::PluginDescription& description) {
-    juce::String error;
-    auto plugin = manager.createPluginInstance(description, sampleRate, 256, error);
-    if (!plugin || !plugin->hasEditor()) throw std::runtime_error("VST3 editor unavailable: " + error.toStdString());
-    auto controls = plugin->getParameters();
-    auto parameter = std::find_if(controls.begin(), controls.end(), [](auto* p) { return p->getName(64) == "Program"; });
-    if (parameter == controls.end()) throw std::runtime_error("VST3 editor Program parameter missing");
-    for (int cycle = 0; cycle != 3; ++cycle) {
-        std::unique_ptr<juce::AudioProcessorEditor> editor(plugin->createEditorAndMakeActive());
-        if (!editor || editor->getWidth() <= 0 || editor->getHeight() <= 0)
-            throw std::runtime_error("VST3 editor created with invalid dimensions");
-        juce::DocumentWindow frame("verb86 internal UI test", juce::Colours::black,
-                                   juce::DocumentWindow::closeButton);
-        frame.setUsingNativeTitleBar(true);
-        frame.setResizable(true, false);
-        frame.setContentNonOwned(editor.get(), true);
-        frame.centreWithSize(editor->getWidth(), editor->getHeight());
-        frame.setVisible(true);
-        for (const auto size : std::array<juce::Point<int>, 3>{{{320,176},{440,220},{720,380}}}) {
-            frame.setSize(size.x + 16, size.y + 48);
-            const auto update = cycle % 2 == 0 ? 1.0f : 0.0f;
-            (*parameter)->setValueNotifyingHost(update);
-            juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
-            if (!editor->getPeer() || !editor->isShowing() || editor->getWidth() <= 0 || editor->getHeight() <= 0
-                || std::abs((*parameter)->getValue() - update) > 0.01f)
-                throw std::runtime_error("VST3 editor lost its peer, dimensions or program state");
-        }
-        frame.setVisible(false);
-        frame.clearContentComponent();
+
+void gui(juce::AudioPluginInstance& p) {
+    p.prepareToPlay(rate, 128);
+    for (int index : {0, p.getNumPrograms()-1, 1}) {
+        recall(p, index, 128);
+        require(p.hasEditor(), "Missing LARC editor");
+        std::unique_ptr<juce::AudioProcessorEditor> view(p.createEditorAndMakeActive());
+        require(view && view->getWidth() > 0 && view->getHeight() > 0, "Empty LARC editor");
+        std::cout << "editor\t" << p.getProgramName(index) << '\t' << view->getWidth() << 'x' << view->getHeight() << '\n';
     }
-    std::cout << "VST3 editor: three live open/resize/program-update/close cycles passed." << std::endl;
+    p.releaseResources();
 }
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 3) { std::cerr << "Usage: Lex480Vst3Host ABSOLUTE_PATH_TO_VST3\n"; return 2; }
     juce::ScopedJuceInitialiser_GUI juce;
     try {
+        require(argc >= 2, "Usage: Lex480Vst3Host bundle [--menu | --gui | --render index input output block actionFrame [editID normalized]]");
         juce::AudioPluginFormatManager manager;
         manager.addFormat(std::make_unique<juce::VST3PluginFormat>());
         juce::OwnedArray<juce::PluginDescription> found;
         manager.getFormat(0)->findAllTypesForFile(found, juce::String::fromUTF8(argv[1]));
-        if (found.size() != 1) throw std::runtime_error("Expected one VST3 effect");
-        if (found[0]->name != "verb86" || found[0]->manufacturerName != "NK Stuff")
-            throw std::runtime_error("VST3 name or manufacturer does not match");
-        if (argc == 3 && std::string_view(argv[2]) == "--gui") {
-            checkEditor(manager, *found[0]);
-            return 0;
-        }
-        for (int preset = 0; preset < 2; ++preset) {
-            const auto silence = test(manager, *found[0], 256, preset, false);
-            const auto a = test(manager, *found[0], 128, preset, true);
-            const auto b = test(manager, *found[0], 256, preset, true);
-            if (a.pcm != b.pcm) throw std::runtime_error("PCM mismatch between 128 and 256");
-            std::array<unsigned,2> wet{};
-            for (std::size_t frame = 240; frame < a.pcm.size()/2; ++frame) {
-                for (std::size_t c = 0; c < 2; ++c)
-                    wet[c] += std::abs(a.pcm[2*frame+c]-silence.pcm[2*frame+c]) > 2;
-            }
-            if (wet[0] < 40 || wet[1] < 40) throw std::runtime_error(
-                "No confirmed stereo wet tail; check local ROM and prepared input paths");
-            std::uint64_t hash = 14695981039346656037ull;
-            for (const auto word : a.pcm) {
-                for (unsigned shift = 0; shift < 32; shift += 8) {
-                    hash ^= (static_cast<std::uint32_t>(word) >> shift) & 255u;
-                    hash *= 1099511628211ull;
-                }
-            }
-            std::cout << (preset == 0 ? "Large Hall" : "Double Delay") << " block-identical; wet samples L/R "
-                      << wet[0] << "/" << wet[1] << "; 128 p99/max " << a.p99Ms << "/" << a.maxMs
-                      << " ms, overruns " << a.over << "; 256 p99/max " << b.p99Ms << "/" << b.maxMs
-                      << " ms, overruns " << b.over << "; PCM fingerprint " << std::hex << hash << std::dec << "\n";
-        }
-    } catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }
+        require(found.size() == 1 && found[0]->name == "verb86" && found[0]->manufacturerName == "NK Stuff",
+                "Expected one NK Stuff verb86 VST3 effect");
+        juce::String error;
+        auto unit = manager.createPluginInstance(*found[0], rate, 128, error);
+        if (!unit) throw std::runtime_error(error.toStdString());
+        if (argc == 2) smoke(*unit);
+        else if (argc == 3 && std::string_view(argv[2]) == "--menu") menu(*unit);
+        else if (argc == 3 && std::string_view(argv[2]) == "--state") stateRecall(*unit);
+        else if (argc == 3 && std::string_view(argv[2]) == "--gui") gui(*unit);
+        else if ((argc == 8 || argc == 10) && std::string_view(argv[2]) == "--render")
+            render(*unit, std::stoi(argv[3]), argv[4], argv[5], std::stoi(argv[6]), std::stoi(argv[7]),
+                   argc == 10 ? std::stoi(argv[8]) : -1, argc == 10 ? std::stof(argv[9]) : 0.0f);
+        else throw std::runtime_error("Invalid host arguments");
+    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

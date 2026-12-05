@@ -16,26 +16,11 @@ import numpy as np
 from build_verb86 import SOURCE, verified_reference
 
 
-RATE = 48000
-BLOCK = 128
-PLAY = 73728
+from verb86_fixture import BLOCK, PLAY, RATE, stimulus
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def stimulus():
-    signal = np.zeros((144000, 2), dtype="<i4")
-    signal[8192, 0] = 22000
-    signal[20480, 1] = -18000
-    angle = 2 * np.pi * np.arange(73728) / RATE
-    # Unequal stereo, two dynamics levels, and continued input after Doppler Play.
-    for channel, frequency in enumerate((997, 631)):
-        tone = np.sin(frequency * angle) + 0.3 * np.sin(77 * angle)
-        tone *= np.where(np.arange(len(tone)) < 24000, 1350, 14900)
-        signal[32768:32768 + len(tone), channel] = np.rint(tone)
-    return signal
 
 
 def compile_host(reference, out):

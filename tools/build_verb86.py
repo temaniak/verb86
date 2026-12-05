@@ -30,19 +30,20 @@ def verified_reference(reference):
     return contents, info, executable
 
 
-def build(reference, stage, juce, out):
+def build(reference, stage, juce, out, build_dir=None):
     contents, info, _ = verified_reference(reference)
     destination = out / "verb86.component"
     if destination.exists():
         raise FileExistsError(f"Choose an output directory without an existing {destination.name}")
     out.mkdir(parents=True, exist_ok=True)
-    binary_dir = out / "build" / "bin"
-    subprocess.run(["cmake", "-S", SOURCE / "native", "-B", out / "build", "-G", "Ninja",
+    build_dir = build_dir or out / "build"
+    binary_dir = build_dir / "bin"
+    subprocess.run(["cmake", "-S", SOURCE / "native", "-B", build_dir, "-G", "Ninja",
                     "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64",
                     "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0", "-DLEX480_EXTENDED_REVERBS=ON",
                     "-DLEX480_VERB86=ON", f"-DLEX480_JUCE_SOURCE={juce}", f"-DLEX480_STAGE={stage}",
                     f"-DLEX480_GENERATED={reference}", f"-DLEX480_BINARY_DIR={binary_dir}"], check=True)
-    subprocess.run(["cmake", "--build", out / "build", "--parallel", "4"], check=True)
+    subprocess.run(["cmake", "--build", build_dir, "--parallel", "4"], check=True)
     with tempfile.TemporaryDirectory(dir=out) as name:
         bundle = Path(name) / destination.name
         target = bundle / "Contents"
@@ -67,5 +68,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("reference", "stage", "juce", "out"):
         parser.add_argument("--" + key, required=True, type=Path)
+    parser.add_argument("--build-dir", type=Path, help="Reuse a matching local CMake build")
     args = parser.parse_args()
-    print(build(*(p.resolve() for p in (args.reference, args.stage, args.juce, args.out))))
+    print(build(*(p.resolve() for p in (args.reference, args.stage, args.juce, args.out)),
+                args.build_dir.resolve() if args.build_dir else None))

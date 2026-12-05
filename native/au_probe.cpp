@@ -1,6 +1,7 @@
 // Both firmware programs are prepared in Initialize. Render advances only
 // the selected board. A program change discards the outgoing audio history.
 #include "controller_api.hpp"
+#include "factory_playback.hpp"
 #include "larc_parameters.hpp"
 #ifdef LEX480_FACTORY_REVERBS
 #include "factory_reverbs.hpp"
@@ -25,11 +26,7 @@
 
 namespace {
 
-constexpr unsigned maxFrames = 512;
-constexpr unsigned maxEdits = 16;
-constexpr unsigned maxScheduled = 64;
-using larc::parameters;
-using larc::program;
+using namespace lex480::playback;
 #ifdef LEX480_FACTORY_REVERBS
 struct RenderScope {
     std::atomic<pthread_t>& current;
@@ -49,7 +46,6 @@ bool controlScheduler(const std::atomic<pthread_t>& rendering) noexcept {
 }
 #endif
 constexpr Float64 sampleRate = 48000;
-constexpr float pcmScale = 1 << 17;
 
 struct AudioBuffers {
     UInt32 count;
@@ -76,161 +72,26 @@ bool validFormat(AudioStreamBasicDescription proposed) {
            proposed.mChannelsPerFrame == expected.mChannelsPerFrame && proposed.mBitsPerChannel == expected.mBitsPerChannel;
 }
 
-struct ProgramState {
-    Lex480Controller* engine = nullptr;
-    bool first = true;
-    std::uint64_t token = 0;
-};
-struct ScheduledEdit {
-    unsigned offset, parameter, value;
-    std::uint64_t token;
-};
-
-struct Unit {
+struct AUHost {
     AudioComponentPlugInInterface interface;
-    std::array<ProgramState, 2> boards{};
-    unsigned active = 0;
     std::atomic<AURenderCallbackStruct> pull{AURenderCallbackStruct{}};
     AudioStreamBasicDescription input = format();
     AudioStreamBasicDescription output = format();
     UInt32 limit = maxFrames;
     std::array<float, 2 * maxFrames> inputSamples, outputSamples;
-    std::array<std::uint32_t, 2 * maxFrames> pcmIn;
-    std::array<std::int32_t, 2 * maxFrames> pcmOut;
-    std::array<ScheduledEdit, maxScheduled> scheduled;
-    unsigned scheduledCount = 0;
-    std::array<std::atomic<std::uint64_t>, parameters.size()> values{};
-    std::array<unsigned, parameters.size()> applied{};
 #ifdef LEX480_FACTORY_REVERBS
-    factory::Bank bank;
     factory::Observers observers;
     AudioUnit owner = nullptr;
     std::atomic<pthread_t> rendering{nullptr};
-    std::atomic<bool> killDry{false};
-#ifdef LEX480_PITCH_FADERS
-    std::atomic<std::uint64_t> pitchDisplay{0};
+    void notify() { observers.changed(owner); }
 #endif
-#if defined(LEX480_PITCH_FADERS) || defined(LEX480_DOPPLER_FADERS)
-    std::atomic<std::uint64_t> larcActionRequest{0};
-#endif
-#endif
-#ifdef LEX480_EXTERNAL_ROM
-    std::array<float, 2> dryHistory{};
-#endif
-    Unit() {
-        for (auto id : parameters) values[id].store(larc::controls[id].factory, std::memory_order_relaxed);
-    }
-
-    unsigned factoryWord(unsigned id, std::uint64_t token) const noexcept {
-#ifdef LEX480_FACTORY_REVERBS
-        const auto& c = larc::controls[id];
-        if (token && c.board < boards.size() && factory::Bank::hasFader(c, token)) {
-            return factory::presets[factory::Bank::index(c.board, token)].words[c.index];
-        }
-#else
-        (void)token;
-#endif
-        return larc::controls[id].factory;
-    }
-
-    std::uint64_t tokenFor(unsigned id) const noexcept {
-#ifdef LEX480_FACTORY_REVERBS
-        if (id != program) return bank.desired(larc::controls[id].board);
-#else
-        (void)id;
-#endif
-        return 0;
-    }
-
-    unsigned word(unsigned id, std::uint64_t token) const noexcept {
-        const auto value = values[id].load(std::memory_order_relaxed);
-        return value >> 16 == token ? value & 0xffff : factoryWord(id, token);
-    }
-    unsigned word(unsigned id) const noexcept { return word(id, tokenFor(id)); }
-    unsigned publicWord(unsigned id) const noexcept {
-#ifdef LEX480_FACTORY_REVERBS
-        if (id == program) {
-            const auto board = word(program);
-            return factory::Bank::index(board, bank.desired(board));
-        }
-#endif
-        return word(id);
-    }
-#ifdef LEX480_FACTORY_REVERBS
-    CFStringRef reverbName() const {
-        const auto i = factory::Bank::index(0, bank.desired(0));
-        return i == 0 ? CFSTR("Large Hall 1.1") : factory::presets[i].au.presetName;
-    }
-#if defined(LEX480_PITCH_FADERS) || defined(LEX480_DOPPLER_FADERS)
-    static bool hasLarcAction(unsigned board, std::uint64_t token) noexcept {
-        const auto family = factory::presets[factory::Bank::index(board, token)].family;
-        return family == 0x12 || family == 0x0b;
-    }
-#endif
-#ifdef LEX480_PITCH_FADERS
-    static bool isPitch(unsigned board, std::uint64_t token) noexcept {
-        return board == 0 && factory::presets[factory::Bank::index(0, token)].family == 0x12;
-    }
-
-    std::uint32_t pitchSteps(std::uint64_t token) const noexcept {
-        const auto display = pitchDisplay.load(std::memory_order_relaxed);
-        return token && (display >> 18) == token ? display & 0x3ffff : larc::invalid;
-    }
-#endif
-#endif
-    bool hasFader(unsigned id) const noexcept {
-        if (id >= parameters.size()) return false;
-#ifdef LEX480_FACTORY_REVERBS
-        if (id != program) {
-            const auto& c = larc::controls[id];
-            return factory::Bank::hasFader(c, bank.desired(c.board));
-        }
-#endif
-        return true;
-    }
-
-    unsigned listFaders(std::array<AudioUnitParameterID, parameters.size()>& visible) const {
-#ifdef LEX480_FACTORY_REVERBS
-        const std::array tokens{bank.desired(0), bank.desired(1)};
-        const auto end = std::copy_if(parameters.begin(), parameters.end(), visible.begin(), [&](unsigned id) {
-            const auto& c = larc::controls[id];
-            return id == program || factory::Bank::hasFader(c, tokens[c.board]);
-        });
-        return static_cast<unsigned>(end-visible.begin()) * sizeof(AudioUnitParameterID);
-#else
-        visible = parameters;
-        return sizeof(parameters);
-#endif
-    }
-    void setWord(unsigned id, unsigned value, std::uint64_t token) noexcept {
-        const auto tagged = (token << 16) | value;
-        auto prior = values[id].load(std::memory_order_relaxed);
-        // A scheduled edit for a retired board cannot replace an edit for
-        // the newer preset while its property setter is publishing it.
-        while ((prior >> 16) <= token && !values[id].compare_exchange_weak(prior, tagged, std::memory_order_relaxed)) {}
-    }
 };
-static_assert(offsetof(Unit, interface) == 0);
-
-unsigned parameterWord(const Unit& unit, unsigned id, float value) noexcept {
-#ifdef LEX480_FACTORY_REVERBS
-    if (id == program) {
-        return value >= 0 && value < factory::presets.size() && value == std::floor(value)
-                   ? static_cast<unsigned>(value) : larc::invalid;
-    }
-    const auto& control = larc::controls[id];
-    if (control.factoryOnlyLabel && value == larc::auValue(id, control.factoryOnlyWord) &&
-        unit.factoryWord(id, unit.tokenFor(id)) == control.factoryOnlyWord)
-        return control.factoryOnlyWord;
-#else
-    (void)unit;
-#endif
-    return larc::parameterWord(id, value);
-}
+using Unit = lex480::playback::Playback<AUHost>;
+static_assert(offsetof(Unit, host) == 0 && offsetof(AUHost, interface) == 0);
 
 OSStatus open(void* instance, AudioComponentInstance owner) {
 #ifdef LEX480_FACTORY_REVERBS
-    static_cast<Unit*>(instance)->owner = owner;
+    static_cast<Unit*>(instance)->host.owner = owner;
 #else
     (void)instance;
     (void)owner;
@@ -240,13 +101,13 @@ OSStatus open(void* instance, AudioComponentInstance owner) {
 
 #ifdef LEX480_FACTORY_REVERBS
 OSStatus addListener(void* instance, AudioUnitPropertyID property, AudioUnitPropertyListenerProc proc, void* context) {
-    return static_cast<Unit*>(instance)->observers.add(property, proc, context);
+    return static_cast<Unit*>(instance)->host.observers.add(property, proc, context);
 }
 OSStatus removeListener(void* instance, AudioUnitPropertyID property, AudioUnitPropertyListenerProc proc) {
-    return static_cast<Unit*>(instance)->observers.remove(property, proc, nullptr, false);
+    return static_cast<Unit*>(instance)->host.observers.remove(property, proc, nullptr, false);
 }
 OSStatus removeListenerData(void* instance, AudioUnitPropertyID property, AudioUnitPropertyListenerProc proc, void* ctx) {
-    return static_cast<Unit*>(instance)->observers.remove(property, proc, ctx, true);
+    return static_cast<Unit*>(instance)->host.observers.remove(property, proc, ctx, true);
 }
 #endif
 
@@ -291,7 +152,7 @@ OSStatus initialize(void* instance) {
             return kAudioUnitErr_FailedInitialization;
         const auto resources = std::filesystem::path(image.dli_fname).parent_path().parent_path() / "Resources";
 #ifdef LEX480_FACTORY_REVERBS
-        if (!unit.bank.initialize(resources, unit.boards, unit.observers, unit.owner)) {
+        if (!unit.bank.initialize(resources, unit.boards, [&unit] { unit.host.notify(); })) {
             uninitialize(instance);
             return kAudioUnitErr_FailedInitialization;
         }
@@ -326,48 +187,6 @@ OSStatus initialize(void* instance) {
 
 bool global(AudioUnitScope scope) { return scope == kAudioUnitScope_Global; }
 bool bus(AudioUnitScope scope) { return scope == kAudioUnitScope_Input || scope == kAudioUnitScope_Output; }
-
-larc::DisplayContext displayContext(const Unit& unit) noexcept {
-    larc::DisplayContext context{unit.word(larc::dco), unit.word(larc::master)};
-#ifdef LEX480_HALL_SIZE_CONTROL
-    static_assert(larc::controls[45].board == 0 && larc::controls[45].index == 0);
-    context.sizeWord = unit.word(45);
-#endif
-#ifdef LEX480_EXTENDED_REVERBS
-    const auto token = unit.bank.desired(0);
-    const auto& preset = factory::presets[factory::Bank::index(0, token)];
-    if (preset.family == 0x67) {
-        context.randomSize = unit.word(larc::randomSizeID, token);
-        context.randomMode = unit.word(larc::randomModeID, token);
-    } else if (preset.family == 0x68) {
-        context.ambienceSize = unit.word(larc::ambienceSizeID, token);
-    }
-#endif
-#ifdef LEX480_PITCH_FADERS
-    const auto pitchToken = unit.bank.desired(0);
-    if (Unit::isPitch(0, pitchToken)) {
-        for (unsigned i = 0; i < std::size(larc::pitchIDs); ++i)
-            context.pitchWords[i] = unit.word(larc::pitchIDs[i], pitchToken);
-        context.pitchSteps = unit.pitchSteps(pitchToken);
-    }
-#endif
-#ifdef LEX480_DOPPLER_FADERS
-    const auto dopplerToken = unit.bank.desired(0);
-    if (factory::presets[factory::Bank::index(0, dopplerToken)].family == 0x0b) {
-        context.dopplerSpeed = unit.word(larc::dopplerSpeedID, dopplerToken);
-        context.dopplerTime = unit.word(larc::dopplerTimeID, dopplerToken);
-    }
-#endif
-#ifdef LEX480_MASTERING_LEVELS
-    const auto masteringToken = unit.bank.desired(0);
-    const auto levels = larc::masteringLevel(factory::presets[factory::Bank::index(0, masteringToken)].family);
-    if (levels.coarse != larc::invalid) {
-        context.masteringCoarse = unit.word(levels.coarse, masteringToken);
-        context.masteringFine = unit.word(levels.fine, masteringToken);
-    }
-#endif
-    return context;
-}
 
 constexpr std::array<AUDependentParameter, 2> hallDependents{{
     {kAudioUnitScope_Global, larc::rtMid}, {kAudioUnitScope_Global, larc::spread}}};
@@ -593,54 +412,15 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     }
 #endif
     case kAudioUnitProperty_StreamFormat:
-        return copyProperty(data, size, scope == kAudioUnitScope_Input ? unit.input : unit.output);
+        return copyProperty(data, size, scope == kAudioUnitScope_Input ? unit.host.input : unit.host.output);
     case kAudioUnitProperty_SampleRate: return copyProperty(data, size, sampleRate);
     case kAudioUnitProperty_ElementCount: return copyProperty(data, size, UInt32{1});
-    case kAudioUnitProperty_MaximumFramesPerSlice: return copyProperty(data, size, unit.limit);
-    case kAudioUnitProperty_SetRenderCallback: return copyProperty(data, size, unit.pull.load(std::memory_order_acquire));
+    case kAudioUnitProperty_MaximumFramesPerSlice: return copyProperty(data, size, unit.host.limit);
+    case kAudioUnitProperty_SetRenderCallback: return copyProperty(data, size, unit.host.pull.load(std::memory_order_acquire));
     case kAudioUnitProperty_InPlaceProcessing: return copyProperty(data, size, UInt32{0});
     case kAudioUnitProperty_SupportedNumChannels: return copyProperty(data, size, AUChannelInfo{2, 2});
     case kAudioUnitProperty_Latency: return copyProperty(data, size, 1.0 / sampleRate);
-    case kAudioUnitProperty_TailTime: {
-        Float64 seconds = 8;
-#ifdef LEX480_FACTORY_REVERBS
-        if (unit.word(program) == 0) {
-            const auto context = displayContext(unit);
-            const auto token = unit.bank.desired(0);
-            const auto family = factory::presets[factory::Bank::index(0, token)].family;
-#ifdef LEX480_DOPPLER_FADERS
-            if (family == 0x0b) {
-                const auto time = larc::dopplerTimeTenths(context.dopplerSpeed, context.dopplerTime);
-                // TIME is the midpoint. A level trigger can also wait for preload.
-                return copyProperty(data, size, std::max(seconds, 1.3 + time / 5.0));
-            }
-#endif
-#ifdef LEX480_EXTENDED_REVERBS
-            if (family == 0x67) {
-                const auto rt = unit.word(larc::randomRtID, token);
-                if (rt == 64) return copyProperty(data, size, std::numeric_limits<Float64>::infinity());
-                const auto midSeconds = context.randomMode < 10 ? larc::randomRtReverbSeconds[context.randomSize][rt] :
-                                                                 larc::randomRtEffectsSeconds[rt];
-                seconds = std::max(seconds, 1.1 + 2.0 * midSeconds * std::max(1.0f, larc::bassRatio[unit.word(larc::randomBassID, token)]));
-                return copyProperty(data, size, seconds);
-            }
-            if (family == 0x68) {
-                const auto rt = unit.word(larc::ambienceRtID, token);
-                seconds = std::max(seconds, 1.1 + 2.0 * larc::ambienceRtReverbSeconds[context.ambienceSize][rt]);
-                return copyProperty(data, size, seconds);
-            }
-#endif
-            if (family != 0) return copyProperty(data, size, seconds);
-            const auto rt = unit.word(larc::rtMid);
-            const auto midSeconds = context.decayMode < 10 ? larc::reverbSeconds[context.sizeWord][rt] :
-                                                            larc::effectsSeconds[rt];
-            // Two nominal 60 dB decay times cover the 18-bit audio floor.
-            // Allow the slower band and the pre-delay/early-reflection path.
-            seconds = std::max(seconds, 1.1 + 2.0 * midSeconds * std::max(1.0f, larc::bassRatio[unit.word(14)]));
-        }
-#endif
-        return copyProperty(data, size, seconds);
-    }
+    case kAudioUnitProperty_TailTime: return copyProperty(data, size, tailSeconds(unit));
     case kAudioUnitProperty_ParameterList: {
         std::array<AudioUnitParameterID, parameters.size()> visible;
         const auto bytes = unit.listFaders(visible);
@@ -702,7 +482,10 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         if (request.inID != 1 && request.inID != 2) return kAudioUnitErr_InvalidParameter;
         auto name = request.inID == 1 ? CFSTR("Large Hall 1.1") : CFSTR("Double Delay 6.2");
 #ifdef LEX480_FACTORY_REVERBS
-        if (request.inID == 1) name = unit.reverbName();
+        if (request.inID == 1) {
+            const auto index = factory::Bank::index(0, unit.bank.desired(0));
+            name = index == 0 ? CFSTR("Large Hall 1.1") : factory::presets[index].au.presetName;
+        }
 #endif
         CFIndex length = CFStringGetLength(name);
         if (request.inDesiredLength > 0) length = std::min<CFIndex>(length, request.inDesiredLength);
@@ -828,14 +611,14 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         const auto* preset = factory::find(static_cast<const AUPreset*>(data)->presetNumber);
         if (!preset) return kAudioUnitErr_InvalidPropertyValue;
         const auto i = static_cast<unsigned>(preset - factory::presets.data());
-        return unit.bank.select(i, unit.values[program], controlScheduler(unit.rendering), true, unit.observers, unit.owner)
+        return unit.bank.select(i, unit.values[program], controlScheduler(unit.host.rendering), true, [&unit] { unit.host.notify(); })
             ? OSStatus{noErr} : OSStatus{kAudioUnitErr_FailedInitialization};
     }
 #endif
     if (property == kAudioUnitProperty_SetRenderCallback) {
         AURenderCallbackStruct callback;
         std::memcpy(&callback, data, sizeof(callback));
-        unit.pull.store(callback, std::memory_order_release);
+        unit.host.pull.store(callback, std::memory_order_release);
         return noErr;
     }
 #ifdef LEX480_EXTERNAL_ROM
@@ -847,12 +630,12 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         AudioStreamBasicDescription proposed;
         std::memcpy(&proposed, data, size);
         if (!validFormat(proposed)) return kAudioUnitErr_FormatNotSupported;
-        (scope == kAudioUnitScope_Input ? unit.input : unit.output) = proposed;
+        (scope == kAudioUnitScope_Input ? unit.host.input : unit.host.output) = proposed;
     } else if (property == kAudioUnitProperty_MaximumFramesPerSlice) {
         UInt32 frames;
         std::memcpy(&frames, data, size);
         if (frames == 0 || frames > maxFrames) return kAudioUnitErr_TooManyFramesToProcess;
-        unit.limit = frames;
+        unit.host.limit = frames;
     }
     return noErr;
 }
@@ -880,8 +663,8 @@ OSStatus setParameter(void* instance, AudioUnitParameterID id, AudioUnitScope sc
     if (id == program) {
         // A host can also call SetParameter from an audio thread. Only the
         // main control thread may perform synchronous preset preparation.
-        return unit.bank.select(word, unit.values[program], pthread_main_np() && controlScheduler(unit.rendering), false,
-                                unit.observers, unit.owner) ? OSStatus{noErr} : OSStatus{kAudioUnitErr_FailedInitialization};
+        return unit.bank.select(word, unit.values[program], pthread_main_np() && controlScheduler(unit.host.rendering), false,
+                                [&unit] { unit.host.notify(); }) ? OSStatus{noErr} : OSStatus{kAudioUnitErr_FailedInitialization};
     }
 #endif
     unit.setWord(id, word, unit.tokenFor(id));
@@ -894,7 +677,7 @@ OSStatus schedule(void* instance, const AudioUnitParameterEvent* events, UInt32 
     for (unsigned i = 0; i < count; ++i) {
         const auto& event = events[i];
         if (!validParameter(unit, event.parameter, event.scope, event.element) || event.eventType != kParameterEvent_Immediate ||
-            event.eventValues.immediate.bufferOffset >= unit.limit) return kAudioUnitErr_InvalidParameter;
+            event.eventValues.immediate.bufferOffset >= unit.host.limit) return kAudioUnitErr_InvalidParameter;
         if (parameterWord(unit, event.parameter, event.eventValues.immediate.value) == larc::invalid)
             return kAudioUnitErr_InvalidParameterValue;
     }
@@ -912,12 +695,6 @@ OSStatus schedule(void* instance, const AudioUnitParameterEvent* events, UInt32 
     return noErr;
 }
 
-std::uint32_t pcm(float sample) noexcept {
-    if (!std::isfinite(sample)) return 0;
-    const auto value = std::lround(std::clamp(sample, -1.0f, 1.0f) * pcmScale);
-    return static_cast<std::uint32_t>(std::min(value, long{131071})) & 0x3ffff;
-}
-
 bool planar(AudioStreamBasicDescription stream) {
     return (stream.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
 }
@@ -932,138 +709,11 @@ bool validBuffers(const AudioBufferList* buffers, const AudioStreamBasicDescript
     return true;
 }
 
-#ifdef LEX480_FACTORY_REVERBS
-void adoptPrograms(Unit& unit) noexcept {
-    for (unsigned i = 0; i < unit.boards.size(); ++i) {
-        auto& board = unit.boards[i];
-        if (unit.bank.adopt(i, board.engine, board.token)) {
-            board.first = true;
-            for (auto id : parameters)
-                if (larc::controls[id].board == i) unit.applied[id] = unit.factoryWord(id, board.token);
-        }
-    }
-}
-#endif
-
-OSStatus renderAudio(Unit& unit, unsigned frames) {
-    std::array<unsigned, parameters.size()> settings;
-    const auto renderToken = [&](unsigned id) -> std::uint64_t {
-        return id == program ? 0 : unit.boards[larc::controls[id].board].token;
-    };
-    for (const auto id : parameters) {
-        const auto token = renderToken(id);
-        settings[id] = token == unit.tokenFor(id) ? unit.word(id, token) : unit.applied[id];
-    }
-    unsigned next = 0, offset = 0;
-    while (offset < frames) {
-        while (next < unit.scheduledCount && unit.scheduled[next].offset == offset) {
-            const auto& edit = unit.scheduled[next++];
-#ifdef LEX480_FACTORY_REVERBS
-            if (edit.parameter == program) {
-                const auto group = factory::presets[edit.value].board;
-                const auto before = unit.bank.desired(group);
-                unit.bank.select(edit.value, unit.values[program], false, false, unit.observers, unit.owner);
-                settings[program] = group;
-                const auto after = unit.bank.desired(group);
-                // Later faders in this scheduled sequence target the new
-                // preset, including edits that land before its first block.
-                if (before != after) {
-                    for (unsigned j = next; j < unit.scheduledCount; ++j) {
-                        auto& later = unit.scheduled[j];
-                        if (later.parameter == program && factory::presets[later.value].board == group) break;
-                        if (larc::controls[later.parameter].board == group && later.token == before)
-                            later.token = after;
-                    }
-                }
-                continue;
-            }
-#endif
-            if (edit.token != unit.tokenFor(edit.parameter) || !unit.hasFader(edit.parameter)) continue;
-            unit.setWord(edit.parameter, edit.value, edit.token);
-            if (edit.token == renderToken(edit.parameter)) settings[edit.parameter] = edit.value;
-        }
-        const auto nextBoard = settings[program];
-        if (unit.active != nextBoard
-#ifdef LEX480_FACTORY_REVERBS
-            && unit.boards[nextBoard].token == unit.bank.desired(nextBoard)
-#endif
-        ) {
-            auto& outgoing = unit.boards[unit.active];
-            if (!outgoing.first) lex480_controller_clear_audio(outgoing.engine);
-            unit.active = nextBoard;
-        }
-        auto& board = unit.boards[unit.active];
-        std::array<Lex480Edit, maxEdits> edits;
-        unsigned editCount = 0;
-        const unsigned capacity = std::min(maxEdits, lex480_controller_edit_space(board.engine));
-#ifdef LEX480_FACTORY_REVERBS
-        const bool killDry = unit.killDry.load(std::memory_order_relaxed);
-#endif
-        for (auto id : parameters) {
-            const auto& c = larc::controls[id];
-            if (c.board != unit.active || editCount == capacity) continue;
-            auto value = settings[id];
-#ifdef LEX480_FACTORY_REVERBS
-            // Override by sending the native MIX word or the two native DRY
-            // levels. The AU faders retain the user's requested values.
-            if (killDry) {
-                if (larc::wetDryMix(c)) value = c.last;
-                if (c.board == 1 && c.index <= 1) value = 0;
-            }
-#endif
-            if (value != unit.applied[id]) {
-#ifdef LEX480_FACTORY_REVERBS
-                if (!factory::Bank::hasFader(c, board.token)) continue;
-#endif
-                edits[editCount++] = {0, c.index, value};
-                unit.applied[id] = value;
-            }
-        }
-#if defined(LEX480_PITCH_FADERS) || defined(LEX480_DOPPLER_FADERS)
-        if (auto request = unit.larcActionRequest.load(std::memory_order_acquire)) {
-            if (request != unit.bank.desired(0) || nextBoard != 0) {
-                unit.larcActionRequest.compare_exchange_strong(request, 0, std::memory_order_relaxed);
-            } else if (Unit::hasLarcAction(unit.active, board.token) && request == board.token && editCount < capacity &&
-                       unit.larcActionRequest.compare_exchange_strong(request, 0, std::memory_order_relaxed)) {
-                edits[editCount++] = {0, lex480LarcActionEdit, 1};
-            }
-        }
-#endif
-        const unsigned end = next < unit.scheduledCount ? std::min(frames, unit.scheduled[next].offset) : frames;
-        const unsigned count = end - offset;
-        const unsigned latency = board.first ? 1 : 0;
-        auto* out = unit.pcmOut.data() + 2 * offset;
-        if (board.first) out[0] = out[1] = 0;
-        const auto written = lex480_controller_render(board.engine, unit.pcmIn.data() + 2 * offset,
-            out + 2 * latency, count, edits.data(), editCount, nullptr);
-        if (written != static_cast<int>(count - latency)) {
-            unit.scheduledCount = 0;
-            return kAudioUnitErr_CannotDoInCurrentContext;
-        }
-#ifdef LEX480_PITCH_FADERS
-        if (Unit::isPitch(unit.active, board.token)) {
-            const auto steps = lex480_controller_pitch_readout(board.engine);
-            unit.pitchDisplay.store((board.token << 18) | steps, std::memory_order_relaxed);
-        }
-#endif
-        board.first = false;
-        offset = end;
-    }
-    // A host may pull a shorter slice than MaximumFramesPerSlice.
-    for (unsigned i = next; i < unit.scheduledCount; ++i) {
-        auto edit = unit.scheduled[i];
-        edit.offset -= frames;
-        unit.scheduled[i - next] = edit;
-    }
-    unit.scheduledCount -= next;
-    return noErr;
-}
-
 OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp,
                 UInt32 element, UInt32 frames, AudioBufferList* output) {
     auto& unit = *static_cast<Unit*>(instance);
 #ifdef LEX480_FACTORY_REVERBS
-    RenderScope rendering(unit.rendering);
+    RenderScope rendering(unit.host.rendering);
 #endif
 #ifdef LEX480_EXTERNAL_ROM
     if (!unit.bank.started()) return kAudioUnitErr_Uninitialized;
@@ -1071,32 +721,32 @@ OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTi
     if (!unit.boards[0].engine) return kAudioUnitErr_Uninitialized;
 #endif
     if (element != 0) return kAudioUnitErr_InvalidElement;
-    if (frames == 0 || frames > unit.limit) return kAudioUnitErr_TooManyFramesToProcess;
-    const auto pull = unit.pull.load(std::memory_order_acquire);
+    if (frames == 0 || frames > unit.host.limit) return kAudioUnitErr_TooManyFramesToProcess;
+    const auto pull = unit.host.pull.load(std::memory_order_acquire);
     if (!flags || !timestamp || !output || !pull.inputProc) return kAudioUnitErr_NoConnection;
 
-    const bool separateInput = planar(unit.input);
+    const bool separateInput = planar(unit.host.input);
     AudioBuffers input{separateInput ? 2u : 1u, {
-        {separateInput ? 1u : 2u, frames * unit.input.mBytesPerFrame, unit.inputSamples.data()},
-        {1, frames * static_cast<UInt32>(sizeof(float)), unit.inputSamples.data() + maxFrames},
+        {separateInput ? 1u : 2u, frames * unit.host.input.mBytesPerFrame, unit.host.inputSamples.data()},
+        {1, frames * static_cast<UInt32>(sizeof(float)), unit.host.inputSamples.data() + maxFrames},
     }};
     AudioUnitRenderActionFlags inputFlags = *flags & ~kAudioUnitRenderAction_OutputIsSilence;
     const auto pulled = pull.inputProc(pull.inputProcRefCon, &inputFlags, timestamp, 0, frames, input.list());
     if (pulled) return pulled;
-    if (!validBuffers(input.list(), unit.input, frames)) return kAudioUnitErr_FormatNotSupported;
+    if (!validBuffers(input.list(), unit.host.input, frames)) return kAudioUnitErr_FormatNotSupported;
     const auto* left = static_cast<const float*>(input.buffers[0].mData);
     const auto* right = separateInput ? static_cast<const float*>(input.buffers[1].mData) : left + 1;
     const unsigned stride = separateInput ? 1 : 2;
 
-    const bool separateOutput = planar(unit.output);
+    const bool separateOutput = planar(unit.host.output);
     if (output->mNumberBuffers != (separateOutput ? 2u : 1u)) return kAudioUnitErr_FormatNotSupported;
     for (unsigned i = 0; i < output->mNumberBuffers; ++i) {
         auto& plane = output->mBuffers[i];
         if (!plane.mData)
-            plane = {separateOutput ? 1u : 2u, frames * unit.output.mBytesPerFrame,
-                     unit.outputSamples.data() + i * maxFrames};
+            plane = {separateOutput ? 1u : 2u, frames * unit.host.output.mBytesPerFrame,
+                     unit.host.outputSamples.data() + i * maxFrames};
     }
-    if (!validBuffers(output, unit.output, frames)) return kAudioUnitErr_FormatNotSupported;
+    if (!validBuffers(output, unit.host.output, frames)) return kAudioUnitErr_FormatNotSupported;
 
 #ifdef LEX480_FACTORY_REVERBS
     adoptPrograms(unit);
@@ -1123,7 +773,7 @@ OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTi
             unit.pcmIn[2 * i] = pcm(left[i * stride]);
             unit.pcmIn[2 * i + 1] = pcm(right[i * stride]);
         }
-        if (const auto status = renderAudio(unit, frames)) return status;
+        if (!renderAudio(unit, frames)) return kAudioUnitErr_CannotDoInCurrentContext;
         for (unsigned i = 0; i < frames; ++i) {
             const auto l = unit.pcmOut[2 * i];
             const auto r = unit.pcmOut[2 * i + 1];
@@ -1135,7 +785,7 @@ OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTi
     if (silence) *flags |= kAudioUnitRenderAction_OutputIsSilence;
     else *flags &= ~kAudioUnitRenderAction_OutputIsSilence;
     for (unsigned i = 0; i < output->mNumberBuffers; ++i)
-        output->mBuffers[i].mDataByteSize = frames * unit.output.mBytesPerFrame;
+        output->mBuffers[i].mDataByteSize = frames * unit.host.output.mBytesPerFrame;
     return noErr;
 }
 
@@ -1178,6 +828,6 @@ AudioComponentMethod lookup(SInt16 selector) {
 extern "C" AudioComponentPlugInInterface* Lex480ProbeFactory(const AudioComponentDescription*) {
     auto* unit = new (std::nothrow) Unit{};
     if (!unit) return nullptr;
-    unit->interface = {open, close, lookup, nullptr};
-    return &unit->interface;
+    unit->host.interface = {open, close, lookup, nullptr};
+    return &unit->host.interface;
 }

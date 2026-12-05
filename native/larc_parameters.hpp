@@ -1,6 +1,8 @@
 #pragma once
 
+#ifndef LEX480_PORTABLE_FACTORY
 #include <AudioToolbox/AudioToolbox.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,14 +13,20 @@
 
 namespace larc {
 
-constexpr AudioUnitParameterID program = 1, rtMid = 3, spread = 5, dco = 18, master = 44;
+#ifdef LEX480_PORTABLE_FACTORY
+enum class ParameterUnit { Generic, Indexed, Percent, Seconds, SampleFrames, Milliseconds, Ratio };
+#else
+using ParameterUnit = AudioUnitParameterUnit;
+#endif
+
+constexpr std::uint32_t program = 1, rtMid = 3, spread = 5, dco = 18, master = 44;
 constexpr unsigned invalid = UINT32_MAX;
 enum class Scale { Index, Time, FineTime, Delay, RtMid, Feedback, Bass, Master };
 
 struct Control {
     const char* name;
     unsigned board, index, last, factory;
-    AudioUnitParameterUnit unit;
+    ParameterUnit unit;
     Scale scale;
     std::span<const char* const> labels;
     unsigned family = 0;
@@ -26,7 +34,13 @@ struct Control {
     const char* factoryOnlyLabel = nullptr;
 };
 struct MasteringLevel { unsigned family, coarse, fine; };
+#ifdef LEX480_PORTABLE_FACTORY
+#include "firmware-scales.inc"
+constexpr auto milliseconds = ParameterUnit::Milliseconds;
+#else
 #include "larc-scales.inc"
+constexpr auto milliseconds = kAudioUnitParameterUnit_Milliseconds;
+#endif
 
 #ifdef LEX480_MASTERING_LEVELS
 constexpr MasteringLevel masteringLevel(unsigned family) noexcept {

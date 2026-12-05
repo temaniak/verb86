@@ -1,0 +1,17 @@
+#pragma once
+#include <array>
+#include <cstdint>
+
+namespace lex480 {
+// The view reads the published AU state once and formats the visible faders
+// locally. This property does not access the engine used by the render thread.
+struct EditorState {
+    std::uint64_t token;
+    std::int32_t preset;
+    std::uint32_t killDry;
+    std::uint32_t romStatus;
+    std::uint32_t romReady;
+    std::array<std::uint16_t, 256> words;
+    std::uint32_t pitchSteps = UINT32_MAX;
+};
+}

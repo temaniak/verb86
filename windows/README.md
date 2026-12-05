@@ -1,11 +1,41 @@
-# verb86 cross-platform test build
+# verb86 by NK Stuff
 
-Brand: NK Stuff. Format: VST3 on Windows and macOS, with an additional AU target on macOS. This first shared wrapper exposes only the Large Hall 1.1 and Double Delay 6.2 factory programs, with a Program selector. It does not expose the macOS research AU's complete LARC controls or preset catalog. It runs at 48 kHz stereo. No ROM or other local input is built into the plugin. No system-wide installation is performed.
+The macOS AU and the macOS/Windows VST3 use the full 480L 4.10 factory bank, LARC scales, controller, HSP and JUCE editor. The verified 1.13.0 source catalog contains 144 programs across 16 banks and 18 algorithms. The menu retains the original slot numbers and released Program order. External firmware is selected in the editor. Audio is stereo at 48 kHz, with one sample of pipeline latency.
 
-Configure this directory with a local JUCE 8.0.14 checkout: set LEX480_JUCE_SOURCE. Set LEX480_SPECIALIZATIONS to the local directory with host-specializations.cpp and z80-specializations.cpp to test the optimized path. On Windows configure for x64 with the Visual Studio 2022 generator, then build Lex480Probe_VST3 and Lex480Vst3Host in Release. On macOS build those targets plus Lex480Probe_AU if needed.
+The source of the bank and the render loop is in `native/factory_bank.hpp` and `native/factory_playback.hpp`. The two plugin backends connect the same `native/larc_editor.cpp` to their host. VST3 exports the native IDs 0–244, including Program at ID 1. IDs 245 and 246 expose the editor’s Kill Dry and button action to host automation. JUCE provides the VST3 bypass and the standard factory program list. The set of VST3 host parameter IDs is fixed. The LARC panel shows the pages and active faders for the selected program.
 
-Use Test-Verb86.ps1 on Windows. The fixture directory holds a locally provided V4.10 ZIP, experimental-proms.bin, prepared/1.1, prepared/6.2, and prepared/code/instructions.dict.gz. On macOS pass the corresponding absolute paths via LEX480_WIN_ROM, LEX480_WIN_PREPARED, LEX480_WIN_HALL, and LEX480_WIN_DELAY and invoke the test host with the absolute VST3 bundle path. The Windows prefix in these environment variables is retained on both systems for identical configuration.
+## Build from local inputs
 
-The internal test host opens the built binary through JUCE's VST3 host API, not a DAW or direct processor call. It checks an impulse against silence, stereo wet output and identical PCM at 128/256 frames, and reports p99/max processing time and deadline misses. It is not a hardware parity or comprehensive automation test.
+The audited full AU preparation directory contains generated factory includes, `catalog.json`, `bank-menu.json`, `larc-pages.json` and `builtin-au-audit.json`. Its bundle’s `Contents/Resources` holds the matching runtime cache. The user supplies the four ROM chips or the complete V4.10 archive at runtime. Generated tables, prepared caches and test evidence stay local.
 
-The Windows editor smoke test is separate: run Test-Verb86.ps1 -Gui. It opens the native VST3 editor in the internal host, changes window size and the Program value, and closes and reopens it three times. This test does not claim per-monitor DPI coverage or manual mouse interaction.
+To build the universal AU on a Mac with a local JUCE 8.0.14 checkout, set the paths and run the following from the source worktree.
+
+```sh
+python3 tools/build_verb86.py --reference "$FACTORY" --stage "$AOT" --juce "$JUCE" --out "$OUT"
+python3 tools/verify_verb86.py --reference "$FACTORY" --candidate "$OUT/verb86.component" --rom "$ROM" --out "$OUT"
+```
+
+The VST3 uses the same inputs. `LEX480_SPECIALIZATIONS` points to the local original controller's generated host and Z80 specializations. On macOS add `-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"` and `-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0` to configure the universal build. On Windows use the VS 2022 x64 generator. Both targets build outside plugin scan directories.
+
+```sh
+cmake -S windows -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
+  -DLEX480_JUCE_SOURCE="$JUCE" -DLEX480_SPECIALIZATIONS="$AOT" \
+  -DLEX480_GENERATED="$FACTORY" -DLEX480_RESOURCES="$RESOURCES"
+cmake --build "$BUILD" --config Release --target Lex480Probe_VST3 Lex480Vst3Host
+```
+
+## Internal host
+
+The Mac comparison checks the standard VST3 factory program list and numeric parameter IDs, then compares stereo PCM to the audited AU on the same input. It triggers Doppler Play inside the render and compares live edits on Hall, Twin Delays, Random Hall, Prime Time and Stereo Adjust. Use `--arch x86_64 --slots 1.1 6.2` for a targeted translated-Intel run. The same test host accepts `--state` for session recall and `--gui` to instantiate the editor across three factory selections.
+
+```sh
+python3 tools/verify_verb86_vst3.py --host "$VSTHOST" --vst "$VST" \
+  --au-report "$OUT/full-au-comparison.json" --au-host "$OUT/verb86-au-host" \
+  --rom "$ROM" --out "$OUT/full-vst3-comparison.json"
+```
+
+On Windows use PowerShell with a locally accessible AU reference report and the verified ROM. The runner checks every factory program and compares its audio hash. Supply `-Fixture` to use an existing matching stereo fixture. The generator otherwise uses Python and NumPy.
+
+```powershell
+.\windows\Test-Verb86.ps1 -Build $build -Rom $rom -ReferenceAudit $referenceAudit
+```
