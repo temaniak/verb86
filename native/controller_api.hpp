@@ -50,9 +50,10 @@ struct Lex480CpuState {
     std::uint32_t ramSize;
 };
 
-enum class Lex480TwinDelaysMode : std::uint8_t { RomLarc, Native };
-using Lex480DoubleDelayMode = Lex480TwinDelaysMode;
-enum class Lex480LargeHallMode : std::uint8_t { RomLarc, Native };
+enum class Lex480FactoryControlMode : std::uint8_t { RomLarc, Native };
+using Lex480TwinDelaysMode = Lex480FactoryControlMode;
+using Lex480DoubleDelayMode = Lex480FactoryControlMode;
+using Lex480LargeHallMode = Lex480FactoryControlMode;
 
 extern "C" {
 Lex480Controller* lex480_controller_create(const char* prepared, const std::uint16_t* rows,
@@ -60,6 +61,10 @@ Lex480Controller* lex480_controller_create(const char* prepared, const std::uint
 Lex480Controller* lex480_controller_create_with_rom(const char* prepared, const std::uint16_t* rows,
                                                     const std::uint16_t* candidates, const lex480::rom::Images*,
                                                     char* error, std::size_t capacity);
+Lex480Controller* lex480_controller_create_factory_control(const char* prepared, const std::uint16_t* rows,
+                                                            const std::uint16_t* candidates, const lex480::rom::Images*,
+                                                            unsigned programNumber, Lex480FactoryControlMode,
+                                                            char* error, std::size_t capacity);
 Lex480Controller* lex480_controller_create_twin_delays(const char* prepared, const std::uint16_t* rows,
                                                        const std::uint16_t* candidates, const lex480::rom::Images*,
                                                        unsigned programNumber, Lex480TwinDelaysMode,

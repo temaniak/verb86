@@ -76,9 +76,10 @@ def compare(host, vst, au_report, au_host, rom, out, slots, arch, jobs):
                     plan = folder / "edit.txt"
                     plan.write_text(f"0 program {p['program']}\n0 init 0\n0 rom-read 2 1\n8192 set {identifier} {au_value}\n")
                     au_pcm = folder / "au.pcm"
-                    # Large Hall runs the single-fader LARC transaction. Its ROM
-                    # comparison is in verify_native_large_hall; compare formats here.
-                    live_au = candidate_au if p["slot"] == "1.1" else reference
+                    # The native-controller tests compare these single-fader
+                    # transactions directly to ROM. Compare plugin formats here.
+                    native_live = p["slot"] == "1.1" or (p["algorithm"] == 0x25 and "prime_rom_prepared" in baseline)
+                    live_au = candidate_au if native_live else reference
                     subprocess.run([*launch, au_host, "--factory-plan", live_au, fixture, plan, au_pcm,
                                     folder / "times.csv", str(BLOCK)], env=env, check=True, capture_output=True)
                     subprocess.run([*launch, host, vst, "--render", str(p["program"]), fixture, output, str(BLOCK),

@@ -14,22 +14,6 @@ constexpr std::array<int, delayWords> delayWordLimits{
     112, 112, 63, 63, 150 // Pan, roll-off and Master
 };
 
-std::span<const std::uint8_t> twinDelaysRecord(const rom::Images& images, unsigned program) {
-    constexpr unsigned firstBank6Slot = 0x21096;
-    constexpr unsigned recordSize = 16 + 2 * delayWords;
-    const auto hostRom = std::span(images.host);
-    if (!rom::isTwinDelaysProgram(program)) throw std::runtime_error("Invalid Twin Delays factory number");
-    const auto slot = program - rom::firstTwinDelaysProgram;
-    const auto pointer = readRomBigEndian(hostRom, firstBank6Slot + 2 * slot, 2);
-    const auto address = readRomBigEndian(hostRom, rom::base + 4 * pointer, 4);
-    if (address < rom::base || address - rom::base > hostRom.size() - recordSize)
-        throw std::runtime_error("Twin Delays record exceeds the V4.10 ROM");
-    const auto preset = hostRom.subspan(address - rom::base, recordSize);
-    if (preset[0] != 0 || preset[1] != 3 || preset[14] != 0 || preset[15] != delayWords)
-        throw std::runtime_error("Invalid Twin Delays factory record");
-    return preset;
-}
-
 unsigned delayPosition(unsigned word, unsigned parameter) noexcept {
     // The ROM treats preset words as signed and clamps to the fader range.
     return static_cast<unsigned>(std::clamp<int>(static_cast<std::int16_t>(word), 0, delayWordLimits[parameter]));
@@ -179,7 +163,7 @@ void Controller::loadTwinDelays(const rom::Images& images) {
 }
 
 bool Controller::editTwinDelays() {
-    if (twinDelaysMode != Lex480TwinDelaysMode::Native) return false;
+    if (nativeFamily != ControlFamily::TwinDelays) return false;
     const auto index = current.parameter;
     const auto value = delayPosition(current.value, index);
     const auto address = [this](unsigned processor, std::uint8_t slot, unsigned target) {

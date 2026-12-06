@@ -1,4 +1,5 @@
 #include "controller_api.hpp"
+#include "effects_controls.hpp"
 #include "hsp_api.hpp"
 #include "pcode_cpu.hpp"
 #include "rom_v410.hpp"
@@ -66,8 +67,27 @@ std::uint32_t readRomBigEndian(std::span<const std::uint8_t> image, unsigned add
 using Clock = std::chrono::steady_clock;
 using Pages = std::array<std::array<std::uint8_t, pageBytes>, 2>;
 
-std::span<const std::uint8_t> twinDelaysRecord(const rom::Images&, unsigned program);
-std::span<const std::uint8_t> hallFactoryRecord(const rom::Images&);
+enum class ControlFamily : std::uint8_t {
+    Prepared, LargeHall = 2, TwinDelays = 3, Effects = 5, RoomPlate = 6, PrimeTime = 0x25
+};
+
+std::span<const std::uint8_t> factoryRecord(const rom::Images& images, unsigned program) {
+    constexpr unsigned headerSize = 16;
+    constexpr unsigned firstBankSlot = 0x2101e;
+    if (program < 1 || program > 210) throw std::runtime_error("Invalid V4.10 factory program number");
+    const auto hostRom = std::span(images.host);
+    const auto slot = program - 1;
+    const auto pointer = readRomBigEndian(hostRom, firstBankSlot + 0x18 * (slot / 10) + 2 * (slot % 10), 2);
+    if (pointer == 0xffff) throw std::runtime_error("Empty V4.10 factory slot");
+    const auto address = readRomBigEndian(hostRom, rom::base + 4 * pointer, 4);
+    if (address < rom::base || address - rom::base > hostRom.size() - headerSize)
+        throw std::runtime_error("Factory preset exceeds the V4.10 ROM");
+    const auto words = readRomBigEndian(hostRom, address + 14, 2);
+    const auto size = headerSize + 2 * words;
+    if (words > 64 || size > hostRom.size() - (address - rom::base))
+        throw std::runtime_error("Invalid V4.10 factory preset size");
+    return hostRom.subspan(address - rom::base, size);
+}
 
 std::uint64_t nanosSince(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
@@ -294,8 +314,7 @@ int adcChannel(std::uint64_t word) {
 class Controller {
 public:
     Controller(const std::filesystem::path&, const std::uint16_t*, const std::uint16_t*, const rom::Images*,
-               std::optional<Lex480TwinDelaysMode> delayMode = std::nullopt, unsigned delayProgram = 52,
-               std::optional<Lex480LargeHallMode> hallMode = std::nullopt);
+               unsigned program = 0, Lex480FactoryControlMode mode = Lex480FactoryControlMode::RomLarc);
     // Decode the initial board plan without consuming input or advancing either CPU.
     bool prepareAudio() { return !fault && (dabFeedback || prepareHsp(0)); }
     void setEventTrace(bool enabled) noexcept {
@@ -361,9 +380,21 @@ private:
     void settleZ80(unsigned processor);
     bool editTwinDelays();
     void advanceNativeEdit();
-    void loadHallControls(const rom::Images&);
+    bool usesHallControl() const noexcept {
+        return nativeFamily == ControlFamily::LargeHall || nativeFamily == ControlFamily::RoomPlate;
+    }
+    void loadHallControls(const rom::Images&, unsigned offset);
     void loadLargeHall(const rom::Images&);
     bool editLargeHall();
+    void loadEffects(const rom::Images&);
+    void appendEffects(unsigned parameter, bool startup);
+    bool editEffects();
+    void loadPrimeTime(const rom::Images&);
+    bool editPrimeTime();
+    void applyPrimeModulation(unsigned processor, bool startup);
+    void appendPrimeControl(unsigned parameter, bool startup);
+    unsigned primePosition(unsigned parameter) const noexcept;
+    void supplyPrimeSlaveRead();
     unsigned hallPosition(unsigned parameter) const noexcept;
     void appendHallTapAddresses(bool startup);
     void appendHallMix(bool startup);
@@ -378,7 +409,7 @@ private:
     unsigned hallFeedbackTime() const noexcept;
     double hallMidCoefficient() const noexcept;
     void appendHallSetup();
-    void appendHallStandby(unsigned firstProcessor);
+    void appendStandby(unsigned firstProcessor);
     void appendHallRestart();
     void loadHallCommandData(unsigned processor, std::uint8_t opcode);
     void serviceHallPeak();
@@ -434,10 +465,11 @@ private:
     } freeze;
     bool inFreeze = false;
     bool markSingleEdit = false;
-    std::optional<Lex480TwinDelaysMode> twinDelaysMode;
+    ControlFamily nativeFamily = ControlFamily::Prepared;
+    std::optional<EffectsControls> effectsControls;
+    bool useRomFader = false;
     std::array<std::uint8_t, 81> delayLevelCurve{};
     std::array<std::array<std::uint16_t, 9>, 2> delayPanCurves{};
-    std::optional<Lex480LargeHallMode> largeHallMode;
     struct HallTap {
         std::uint8_t processor, slot;
         std::uint16_t base, spread;
@@ -448,6 +480,8 @@ private:
         std::uint8_t processor, slot, format, curve;
     };
     std::array<HallGainRoute, 4> hallMixRoutes{};
+    std::array<HallGainRoute, 6> hallMidRoutes{};
+    std::array<HallGainRoute, 2> hallBassRoutes{};
     std::array<HallGainRoute, 10> hallShapeRoutes{};
     using HallCurve = std::array<std::uint16_t, 9>;
     std::array<HallCurve, 2> hallMixCurves{};
@@ -466,7 +500,8 @@ private:
         HallFilter filter;
         std::uint8_t scale, limit;
     };
-    std::array<HallDiffusionRoute, 4> hallDiffusionRoutes{};
+    std::array<HallDiffusionRoute, 6> hallDiffusionRoutes{};
+    unsigned hallDiffusionCount = 0;
     std::array<std::uint16_t, 64> hallReverbTimes{};
     std::array<std::uint8_t, 10> hallBassFactors{};
     struct HallDecayTap {
@@ -514,31 +549,33 @@ private:
 
 Controller::Controller(const std::filesystem::path& prepared, const std::uint16_t* rows,
                        const std::uint16_t* candidates, const rom::Images* imported,
-                       std::optional<Lex480TwinDelaysMode> delayMode, unsigned delayProgram,
-                       std::optional<Lex480LargeHallMode> hallMode)
+                       unsigned program, Lex480FactoryControlMode mode)
     : slaves{Slave(prepared, "z80-0", fault), Slave(prepared, "z80-1", fault)},
-      hsp(lex480_hsp_create(), lex480_hsp_destroy), twinDelaysMode(delayMode), largeHallMode(hallMode) {
+      hsp(lex480_hsp_create(), lex480_hsp_destroy) {
     if (!hsp) throw std::bad_alloc();
-    if (delayMode && !imported) throw std::runtime_error("Twin Delays requires the V4.10 ROM");
-    if (hallMode && !imported) throw std::runtime_error("Large Hall requires the V4.10 ROM");
-    const auto stock = delayMode ? twinDelaysRecord(*imported, delayProgram) : std::span<const std::uint8_t>{};
-    if (delayMode == Lex480TwinDelaysMode::Native) {
+    if (program && !imported) throw std::runtime_error("Factory controller requires the V4.10 ROM");
+    const auto stock = program ? factoryRecord(*imported, program) : std::span<const std::uint8_t>{};
+    if (program && mode == Lex480FactoryControlMode::Native) {
+        if (stock[0] != 0) throw std::runtime_error("Unsupported native V4.10 algorithm");
+        nativeFamily = static_cast<ControlFamily>(stock[1]);
         record.assign(stock.begin(), stock.end());
-        faderWords = delayWords;
-        loadTwinDelays(*imported);
-        if (fault) throw std::runtime_error(errorText());
-    } else if (hallMode == Lex480LargeHallMode::Native) {
-        loadLargeHall(*imported);
+        faderWords = (record.size() - 16) / 2;
+        if (nativeFamily == ControlFamily::TwinDelays && rom::isTwinDelaysProgram(program) && faderWords == delayWords)
+            loadTwinDelays(*imported);
+        else if (usesHallControl())
+            loadLargeHall(*imported);
+        else if (nativeFamily == ControlFamily::Effects)
+            loadEffects(*imported);
+        else if (nativeFamily == ControlFamily::PrimeTime)
+            loadPrimeTime(*imported);
+        else
+            throw std::runtime_error("Unsupported native V4.10 algorithm");
         if (fault) throw std::runtime_error(errorText());
     } else {
+        useRomFader = program != 0;
         loadPreparedHost(prepared, imported);
-        if (delayMode && !std::equal(stock.begin(), stock.end(), record.begin(), record.end()))
-            throw std::runtime_error("Prepared Twin Delays program differs from the factory ROM");
-        if (hallMode) {
-            const auto hall = hallFactoryRecord(*imported);
-            if (!std::equal(hall.begin(), hall.end(), record.begin(), record.end()))
-                throw std::runtime_error("Prepared Large Hall program differs from the factory ROM");
-        }
+        if (useRomFader && !std::equal(stock.begin(), stock.end(), record.begin(), record.end()))
+            throw std::runtime_error("Prepared factory program differs from the V4.10 ROM");
     }
     if (masteringFamily)
         lex480_hsp_hold_wide_operand(hsp.get());
@@ -598,6 +635,7 @@ void Controller::loadPreparedHost(const std::filesystem::path& prepared, const r
     }
     const bool parametricEq = masteringFamily == 0x32 || masteringFamily == 0x70;
     if (parametricEq) hostBusWatch = PcodeCpu::Watch::EqAperture;
+    if (useRomFader && record[0] == 0 && record[1] == 0x25) hostBusWatch = PcodeCpu::Watch::PrimeAperture;
     host.setWatch(hostBusWatch);
     if (imported) {
         for (const auto& chip : rom::chips)
@@ -973,6 +1011,8 @@ bool Controller::hostBoundary() {
 
 #include "twin_delays_control.inc"
 #include "large_hall_control.inc"
+#include "effects_control.inc"
+#include "prime_time_control.inc"
 
 void Controller::appendZ80(unsigned processor, std::uint8_t opcode, std::span<const std::uint8_t> data,
                            std::uint8_t firstByte) {
@@ -990,7 +1030,7 @@ void Controller::appendZ80(unsigned processor, std::uint8_t opcode, std::span<co
 }
 
 void Controller::advanceNativeEdit() {
-    if (largeHallMode == Lex480LargeHallMode::Native && current.parameter == 0 && nextNativeCommand > 0) {
+    if (usesHallControl() && current.parameter == 0 && nextNativeCommand > 0) {
         const auto& done = nativeCommands[nextNativeCommand - 1];
         if (done.opcode == 0x29) hallPeakSubscribers |= 1u << done.processor;
     }
@@ -1008,7 +1048,7 @@ void Controller::advanceNativeEdit() {
 #endif
         return;
     }
-    if (largeHallMode == Lex480LargeHallMode::Native) loadHallCommandData(message.processor, message.opcode);
+    if (usesHallControl()) loadHallCommandData(message.processor, message.opcode);
     sendZ80(message.processor, message.opcode, std::span(message.data).first(message.size), message.firstByte);
     waitingSlave = message.processor;
 }
@@ -1120,7 +1160,7 @@ void Controller::pumpHost() {
                 record[offset + 1] = static_cast<std::uint8_t>(current.value);
             }
         }
-        if (editTwinDelays() || editLargeHall()) return;
+        if (editTwinDelays() || editLargeHall() || editEffects() || editPrimeTime()) return;
     }
     if (!legacyHost) {
         fail("No control path for native program", current.parameter);
@@ -1136,12 +1176,9 @@ void Controller::pumpHost() {
             host.put(0xb808, 0, 4);
             host.put(0xb80c, 1, 4);
         } else {
-            const bool delayLarc = twinDelaysMode == Lex480TwinDelaysMode::RomLarc &&
-                current.parameter <= delayMaster;
-            const bool hallLarc = largeHallMode == Lex480LargeHallMode::RomLarc;
             const bool randomInfinite = host.value(0xbe70, 2) == 0x67 &&
                 (freeze.live || host.value(0xbb3a, 2) == 64 || (current.parameter == 2 && current.value == 64));
-            if (pitchBoard || dopplerBoard || masteringFamily || randomInfinite || delayLarc || hallLarc) {
+            if (pitchBoard || dopplerBoard || masteringFamily || randomInfinite || useRomFader) {
                 // One iteration of the original record-load transaction.
                 // Whole-record redispatch replaces Glide with Fine, or
                 // re-applies finite feedback coefficients during Infinite.
@@ -1223,6 +1260,7 @@ void Controller::pumpHost() {
             step += retired - 1;
             continue;
         }
+        if (hostBusWatch == PcodeCpu::Watch::PrimeAperture) supplyPrimeSlaveRead();
         if (!checkHostPc() || (!hostBoundary() && !host.step())) return;
         if (hostBusWatch != PcodeCpu::Watch::Off) publishHostBus();
     }
@@ -1333,14 +1371,14 @@ unsigned Controller::timer(std::uint64_t deadline, const std::uint32_t* input) {
         emit(irq, -1, DuartIrq, 0x67324, 0x40005, 0x08);
         if (legacyHost) {
             if (!serviceRomPeak(irq)) return boundary;
-        } else if (largeHallMode == Lex480LargeHallMode::Native) {
+        } else if (usesHallControl()) {
 #ifdef LEX480_HALL_RESET_PROBE
             if (resetProbe.loaderGuard) emit(irq,-1,ProbePeakExit,0x67218,0x421,1,0);
             else
 #endif
                 serviceHallPeak();
         } else {
-            // Twin Delays samples the input peaks on IRQ5 and has no DSP peak subscriptions.
+            // These programs sample input peaks on IRQ5 and have no DSP peak subscriptions.
             const auto peakWord = (std::uint32_t{peak[0]} << 24) | (std::uint32_t{peak[1]} << 16);
             emit(irq, -1, InputPeak, 0, 0, peakWord, 4);
         }
@@ -1674,16 +1712,29 @@ Lex480Controller* lex480_controller_create_with_rom(const char* prepared, const 
     }
 }
 
-Lex480Controller* lex480_controller_create_twin_delays(const char* prepared, const std::uint16_t* rows,
-                                                       const std::uint16_t* candidates, const lex480::rom::Images* imported,
-                                                       unsigned programNumber, Lex480TwinDelaysMode mode,
-                                                       char* error, std::size_t capacity) {
+Lex480Controller* lex480_controller_create_factory_control(const char* prepared, const std::uint16_t* rows,
+                                                            const std::uint16_t* candidates, const lex480::rom::Images* imported,
+                                                            unsigned programNumber, Lex480FactoryControlMode mode,
+                                                            char* error, std::size_t capacity) {
     try {
-        return new Lex480Controller(prepared, rows, candidates, imported, mode, programNumber);
+        if (!programNumber) throw std::runtime_error("Invalid V4.10 factory program number");
+        return new Lex480Controller(prepared, rows, candidates, imported, programNumber, mode);
     } catch (const std::exception& failure) {
         std::snprintf(error, capacity, "%s", failure.what());
         return nullptr;
     }
+}
+
+Lex480Controller* lex480_controller_create_twin_delays(const char* prepared, const std::uint16_t* rows,
+                                                       const std::uint16_t* candidates, const lex480::rom::Images* imported,
+                                                       unsigned programNumber, Lex480TwinDelaysMode mode,
+                                                       char* error, std::size_t capacity) {
+    if (!lex480::rom::isTwinDelaysProgram(programNumber)) {
+        std::snprintf(error, capacity, "%s", "Invalid Twin Delays factory number");
+        return nullptr;
+    }
+    return lex480_controller_create_factory_control(prepared, rows, candidates, imported, programNumber,
+                                                     mode, error, capacity);
 }
 
 Lex480Controller* lex480_controller_create_double_delay(const char* prepared, const std::uint16_t* rows,
@@ -1695,12 +1746,8 @@ Lex480Controller* lex480_controller_create_double_delay(const char* prepared, co
 Lex480Controller* lex480_controller_create_large_hall(const char* prepared, const std::uint16_t* rows,
                                                       const std::uint16_t* candidates, const lex480::rom::Images* imported,
                                                       Lex480LargeHallMode mode, char* error, std::size_t capacity) {
-    try {
-        return new Lex480Controller(prepared, rows, candidates, imported, std::nullopt, 0, mode);
-    } catch (const std::exception& failure) {
-        std::snprintf(error, capacity, "%s", failure.what());
-        return nullptr;
-    }
+    return lex480_controller_create_factory_control(prepared, rows, candidates, imported,
+                                                     lex480::rom::largeHallProgram, mode, error, capacity);
 }
 
 void lex480_controller_destroy(Lex480Controller* board) { delete board; }

@@ -503,6 +503,36 @@ void PcodeCpu::bindZ80ImmediateWord(std::uint32_t address) {
     codeAt[address] = index;
 }
 
+void PcodeCpu::addZ80Call(std::uint16_t address, std::uint16_t target) {
+    if (!little || address >= memory.size() - 2) throw std::runtime_error("Invalid Z80 CALL address");
+    const auto signature = 0xcdu | (std::uint64_t{target} << 8);
+    for (auto index = codeAt[address]; index != noCode; index = code[index].nextVersion)
+        if (code[index].length == 3 && code[index].signature == signature) return;
+
+    // Effects reaches this boot call before its enabled DSP loop. The
+    // prepared runtime dictionary may only contain the later variant.
+    Instruction instruction{};
+    instruction.bytes[0] = 0xcd;
+    instruction.bytes[1] = static_cast<std::uint8_t>(target);
+    instruction.bytes[2] = static_cast<std::uint8_t>(target >> 8);
+    instruction.opBegin = static_cast<std::uint32_t>(operations.size());
+    instruction.nextVersion = codeAt[address];
+    instruction.opCount = 3;
+    instruction.length = 3;
+    instruction.signature = signature;
+    instruction.signatureMask = 0xffffffu;
+    codeAt[address] = static_cast<std::uint32_t>(code.size());
+    code.push_back(instruction);
+    const Operand stack{.local = registers.data() + names[sp].offset, .space = Space::Local, .width = 2};
+    const Operand two{.offset = 2, .space = Space::Constant, .width = 2};
+    const Operand space{.offset = memorySpace, .space = Space::Constant, .width = 4};
+    const Operand resume{.offset = static_cast<std::uint16_t>(address + 3), .space = Space::Constant, .width = 2};
+    const Operand destination{.offset = target, .space = Space::Memory, .width = 2};
+    operations.push_back({stack, stack, two, {}, Subtract, 0, 0});
+    operations.push_back({{}, space, stack, resume, Store, 0, 0});
+    operations.push_back({{}, destination, {}, {}, Call, 0, 0});
+}
+
 void PcodeCpu::fail(const char* reason, std::uint32_t detail) const noexcept {
     fault.set(label.c_str(), reason, counter, detail);
 }
@@ -630,7 +660,9 @@ void PcodeCpu::noteWrite(std::uint32_t address, unsigned size, std::uint64_t val
         watch == Watch::Peak ? (address == 0 || address == peakA || address == peakB) :
         watch == Watch::PitchAperture ? (address == 0xc0015 ||
             (counter >= 0x6cfc0 && counter < 0x6d376 && (address & 0xfa000) == 0x48000)) :
-        watch == Watch::EqAperture && (address & 0xfa000) == 0x48000;
+        watch == Watch::EqAperture ? (address & 0xfa000) == 0x48000 :
+        watch == Watch::PrimeAperture && counter >= 0x92904 && counter < 0x92d32 &&
+            (address & 0xfa000) == 0x48000;
     if (!captured) return;
     if (writeCount == writes.size()) {
         fail("too many watched writes per instruction");

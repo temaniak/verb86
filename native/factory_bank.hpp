@@ -75,12 +75,12 @@ class Bank {
 #endif
         const auto* path = paths[index].c_str();
         Lex480Controller* engine;
-        if (imported && number == lex480::rom::largeHallProgram) {
-            engine = lex480_controller_create_large_hall(path, control, fallback, imported,
-                                                         Lex480LargeHallMode::Native, error, sizeof(error));
-        } else if (imported && lex480::rom::isTwinDelaysProgram(number)) {
-            engine = lex480_controller_create_twin_delays(path, control, fallback, imported,
-                                                          number, Lex480TwinDelaysMode::Native, error, sizeof(error));
+        const auto family = presets[index].family;
+        const bool nativeController = family == 0x02 || family == 0x05 || family == 0x06 || family == 0x25 ||
+            lex480::rom::isTwinDelaysProgram(number);
+        if (imported && nativeController) {
+            engine = lex480_controller_create_factory_control(path, control, fallback, imported, number,
+                                                              Lex480FactoryControlMode::Native, error, sizeof(error));
         } else {
             engine = lex480_controller_create_with_rom(path, control, fallback, imported, error, sizeof(error));
         }

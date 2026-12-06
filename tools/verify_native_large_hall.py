@@ -10,6 +10,7 @@ import tempfile
 
 import numpy as np
 
+from src.catalog import load_catalog
 from src.native_controller import CpuState
 from tools.verify_native_double_delay import DoubleDelay, RomImages
 
@@ -29,19 +30,27 @@ CONTROLS = (
 
 
 class LargeHall(DoubleDelay):
-    def __init__(self, binary, resources, rom_dir):
+    def __init__(self, binary, resources, rom_dir, program=None):
         super().__init__(binary, resources, rom_dir)
         rows = ct.c_uint16 * 1024
-        self.create = self.lib.lex480_controller_create_large_hall
-        self.create.argtypes = [ct.c_char_p, rows, rows, ct.POINTER(RomImages), ct.c_uint8,
-                                ct.c_char_p, ct.c_size_t]
+        self.creation_args = []
+        self.slot = "1.1"
+        arguments = [ct.c_char_p, rows, rows, ct.POINTER(RomImages)]
+        if program is None:
+            self.create = self.lib.lex480_controller_create_large_hall
+        else:
+            self.slot = program["slot"]
+            self.create = self.lib.lex480_controller_create_factory_control
+            self.creation_args = [(program["bank"] - 1) * 10 + program["program"]]
+            arguments.append(ct.c_uint)
+        self.create.argtypes = arguments + [ct.c_uint8, ct.c_char_p, ct.c_size_t]
         self.create.restype = ct.c_void_p
 
     @contextmanager
     def open(self, native, native_prepared=None):
-        folder = (native_prepared if native and native_prepared else self.prepared) / "1.1"
+        folder = (native_prepared if native and native_prepared else self.prepared) / self.slot
         error = ct.create_string_buffer(256)
-        board = self.create(bytes(folder), *self.tables, ct.byref(self.rom), native, error, len(error))
+        board = self.create(bytes(folder), *self.tables, ct.byref(self.rom), *self.creation_args, native, error, len(error))
         if not board:
             raise RuntimeError(error.value.decode())
         try:
@@ -58,12 +67,12 @@ class LargeHall(DoubleDelay):
             self.lib.lex480_controller_destroy(board)
 
 
-def z80_only(source, target):
-    folder = target / "1.1"
+def z80_only(source, target, slot):
+    folder = target / slot
     code = target / "code"
     folder.mkdir()
-    code.mkdir()
-    for path in (source / "1.1").glob("z80-*"):
+    code.mkdir(exist_ok=True)
+    for path in (source / slot).glob("z80-*"):
         shutil.copy2(path, folder / path.name)
     for path in (source / "code").glob("instructions.dict*"):
         shutil.copy2(path, code / path.name)
@@ -98,8 +107,8 @@ def compare(effect, native_prepared, name, signal, changes, block=128):
             "interrupts": sum(event[2] == 3 for event in observed), "pcm_sha256": sha256(pcm.tobytes()).hexdigest()}
 
 
-def check(effect, native_prepared):
-    z80_only(effect.prepared, native_prepared)
+def compare_start(effect, native_prepared):
+    z80_only(effect.prepared, native_prepared, effect.slot)
     with effect.open(False) as rom, effect.open(True, native_prepared) as native:
         pages = list(effect.pages(rom))
         if pages != list(effect.pages(native)):
@@ -112,7 +121,12 @@ def check(effect, native_prepared):
             if (reference.ram_digest() != candidate.ram_digest() or list(reference.registers) != list(candidate.registers)
                     or reference.pc != candidate.pc or reference.instructions != candidate.instructions
                     or reference.interruptible_at != candidate.interruptible_at):
-                raise ValueError(f"Native loader left different starting state in Z80 {processor}")
+                raise ValueError(f"{effect.slot} native loader left different starting state in Z80 {processor}")
+    return pages
+
+
+def check(effect, native_prepared):
+    pages = compare_start(effect, native_prepared)
     rng = np.random.default_rng(48011)
     noise = rng.integers(-16000, 16001, (98_304, 2), dtype=np.int32)
     impulse = np.zeros_like(noise)
@@ -157,14 +171,41 @@ def check(effect, native_prepared):
             "pre_delay_sweeps": pre_delay_sweeps}
 
 
+def check_bank(args, prepared):
+    catalog = load_catalog(args.rom_dir / "host-68008-v410.bin")
+    algorithm = {"large-hall": 2, "room-plate": 6}[args.bank]
+    hall_programs = [program for program in catalog["programs"] if program["algorithm"] == algorithm]
+    rng = np.random.default_rng(48002)
+    noise = rng.integers(-16000, 16001, (98_304, 2), dtype=np.int32)
+    impulse = np.zeros_like(noise)
+    impulse[4096] = [28672, 0]
+    impulse[49664] = [0, -23552]
+    changes = [(8192 + 2048 * index, index, value) for index, (_, value, _) in enumerate(CONTROLS)
+               if algorithm == 2 or not 11 <= index <= 18]
+    changes.extend([(64_000, 0, 0), (64_127, 4, 201), (82_667, 0, 31)])
+    for program in hall_programs:
+        effect = LargeHall(args.binary, args.resources, args.rom_dir, program)
+        pages = compare_start(effect, prepared)
+        results = []
+        for block in (128, 256):
+            results.append(compare(effect, prepared, "impulses", impulse, [], block))
+            results.append(compare(effect, prepared, "all_controls", noise, changes, block))
+        print(f'{effect.slot} factory and all controls match ROM LARC', flush=True)
+        yield {"slot": effect.slot, "wcs": [sha256(page).hexdigest() for page in pages], "checks": results}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("binary", "resources", "rom-dir", "out"):
         parser.add_argument("--" + key, required=True, type=Path)
+    parser.add_argument("--bank", choices=("large-hall", "room-plate"), help="Compare every preset in the selected family")
     args = parser.parse_args()
-    effect = LargeHall(args.binary, args.resources, args.rom_dir)
     with tempfile.TemporaryDirectory(prefix="large-hall-z80-") as directory:
-        report = check(effect, Path(directory))
+        if args.bank:
+            report = {"sample_rate": 48000, "bank": list(check_bank(args, Path(directory)))}
+        else:
+            effect = LargeHall(args.binary, args.resources, args.rom_dir)
+            report = check(effect, Path(directory))
     report["binary_sha256"] = sha256(args.binary.read_bytes()).hexdigest()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")

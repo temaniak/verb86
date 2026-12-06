@@ -1343,7 +1343,8 @@ public class TracePreset extends GhidraScript {
 
     private boolean bindDirectSlaveRam(FactoryPreset preset) {
         boolean eq = preset.algorithm == 0x32 || preset.algorithm == 0x70;
-        if (!eq && preset.algorithm != 0x12) return false;
+        boolean primeTime = preset.algorithm == 0x25;
+        if (!eq && !primeTime && preset.algorithm != 0x12) return false;
         for (int id = 0; id < slaves.length; id++)
             host.put(0xe41a + id * 4, SLAVE_BUS[id], 4);
         host.memoryRead = this::readAperture;
@@ -1351,14 +1352,15 @@ public class TracePreset extends GhidraScript {
             int relative = address - SLAVE_BUS[0];
             return relative >= 0 && relative < slaves.length * 0x4000 && (relative & 0x3fff) < 0x2000;
         }, write -> {
-            if (!eq && (write.pc < 0x6cfc0 || write.pc >= 0x6d376)) return;
+            if (primeTime && (write.pc < 0x92904 || write.pc >= 0x92d32)) return;
+            if (!primeTime && !eq && (write.pc < 0x6cfc0 || write.pc >= 0x6d376)) return;
             int id = (write.address - SLAVE_BUS[0]) / 0x4000;
             int offset = write.address - SLAVE_BUS[id];
             if (offset + write.bytes.length > 0x2000)
                 throw new IllegalStateException("DMA crosses slave RAM boundary");
             slaves[id].put(offset, write.bytes);
             trace.printf("68008 %06x %s DMA %06x -> S%d/%04x <- %s%n", write.pc,
-                eq ? "EQ" : "Pitch", write.address, id, offset, HexFormat.of().formatHex(write.bytes));
+                primeTime ? "PrimeTime" : eq ? "EQ" : "Pitch", write.address, id, offset, HexFormat.of().formatHex(write.bytes));
         });
         return true;
     }

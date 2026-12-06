@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -32,7 +33,28 @@ def compile_host(reference, out):
     return host
 
 
-def compare(reference, candidate, rom, out, jobs):
+def prime_reference_view(work, ref_bin, stock, prepared, catalog):
+    """Run the audited ROM engine with corrected Prime Time factory SRAM."""
+    contents = work / "prime-reference" / "Contents"
+    executable = contents / "MacOS" / ref_bin.name
+    executable.parent.mkdir(parents=True)
+    shutil.copy2(ref_bin, executable)
+    resources = contents / "Resources"
+    destinations = resources / "prepared"
+    destinations.mkdir(parents=True)
+    for path in stock.iterdir():
+        if path.name != "prepared":
+            (resources / path.name).symlink_to(path.resolve())
+    slots = {program["slot"] for program in catalog if program["algorithm"] == 0x25}
+    for path in (stock / "prepared").iterdir():
+        target = prepared / path.name if path.name in slots else path
+        if not target.exists():
+            raise ValueError(f"Missing corrected Prime Time ROM state for {path.name}")
+        (destinations / path.name).symlink_to(target.resolve())
+    return executable
+
+
+def compare(reference, candidate, rom, out, jobs, prime_prepared=None):
     ref_contents, _, ref_bin = verified_reference(reference)
     out.mkdir(parents=True, exist_ok=True)
     info = plistlib.loads((candidate / "Contents/Info.plist").read_bytes())
@@ -100,6 +122,7 @@ def compare(reference, candidate, rom, out, jobs):
         env = dict(os.environ, LEX480_ROM_SELECTION_FILE=str(selection))
         fixture = work / "input.bin"
         fixture.write_bytes(struct.pack("<II", len(signal), 0) + signal.tobytes())
+        prime_bin = prime_reference_view(work, ref_bin, stock, prime_prepared, catalog) if prime_prepared else ref_bin
         def render(pair):
             i, p = pair
             with tempfile.TemporaryDirectory(dir=work) as folder:
@@ -111,7 +134,8 @@ def compare(reference, candidate, rom, out, jobs):
                 plan.write_text("\n".join(commands) + "\n")
                 outputs = []
                 routes = []
-                for image in (ref_bin, binary):
+                program_reference = prime_bin if p["algorithm"] == 0x25 else ref_bin
+                for image in (program_reference, binary):
                     pcm = run / "out.pcm"
                     process = subprocess.run([host, "--factory-plan", image, fixture, plan, pcm, run / "time.csv",
                                               str(BLOCK)], env=env, text=True, capture_output=True)
@@ -142,6 +166,8 @@ def compare(reference, candidate, rom, out, jobs):
                   program_positions=len(catalog), reserved_programs={i: p["slot"] for i, p in closed.items()},
                   banks=len(banks), algorithms=len(layouts), pages=sum(map(len, layouts.values())), resources_compared=len(paths),
                   catalog_count=len(active), passed=sum(p["passed"] for p in programs), programs=programs)
+    if prime_prepared:
+        report["prime_rom_prepared"] = str(prime_prepared)
     report_path = out / "full-au-comparison.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     print(f"{report['passed']}/{len(active)} passed. {report_path}", flush=True)
@@ -153,5 +179,8 @@ if __name__ == "__main__":
     for key in ("reference", "candidate", "rom", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=3, choices=range(1, 9))
+    parser.add_argument("--prime-prepared", type=Path, help="Original ROM Prime Time states prepared with mapped DMA")
     args = parser.parse_args()
-    raise SystemExit(0 if compare(*(p.resolve() for p in (args.reference, args.candidate, args.rom, args.out)), args.jobs) else 1)
+    prime_prepared = args.prime_prepared.resolve() if args.prime_prepared else None
+    raise SystemExit(0 if compare(*(p.resolve() for p in (args.reference, args.candidate, args.rom, args.out)),
+                                  args.jobs, prime_prepared) else 1)

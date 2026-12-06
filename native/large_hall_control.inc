@@ -15,30 +15,22 @@ constexpr std::array<int, 24> hallWordLimits{
     63, 63, 63, 99, 19,
 };
 
-std::span<const std::uint8_t> hallFactoryRecord(const rom::Images& images) {
-    constexpr unsigned firstBank1Slot = 0x2101e;
-    constexpr unsigned recordSize = 16 + 2 * hallWordLimits.size();
-    const auto hostRom = std::span(images.host);
-    const auto pointer = readRomBigEndian(hostRom, firstBank1Slot, 2);
-    const auto address = readRomBigEndian(hostRom, rom::base + 4 * pointer, 4);
-    if (address < rom::base || address - rom::base > hostRom.size() - recordSize)
-        throw std::runtime_error("Large Hall record exceeds the V4.10 ROM");
-    const auto preset = hostRom.subspan(address - rom::base, recordSize);
-    if (preset[0] != 0 || preset[1] != 2 || preset[14] != 0 || preset[15] != hallWordLimits.size())
-        throw std::runtime_error("Invalid Large Hall V4.10 factory record");
-    return preset;
-}
-
-void Controller::loadHallControls(const rom::Images& images) {
+void Controller::loadHallControls(const rom::Images& images, unsigned offset) {
     constexpr unsigned spreadData = 0x09b476;
     const auto read = [&](unsigned address, unsigned size) {
         return readRomBigEndian(images.host, address, size);
     };
     const auto byte = [&](unsigned address) { return static_cast<std::uint8_t>(read(address, 1)); };
     const auto word = [&](unsigned address) { return static_cast<std::uint16_t>(read(address, 2)); };
-    hallSpreadBias = read(spreadData, 2);
+    const auto loadGainRoutes = [&](auto& routes, unsigned start) {
+        for (unsigned index = 0; index < routes.size(); ++index) {
+            const auto address = start + offset + 4 * index;
+            routes[index] = {byte(address), byte(address + 1), byte(address + 2), byte(address + 3)};
+        }
+    };
+    hallSpreadBias = read(spreadData + offset, 2);
     for (unsigned index = 0; index < hallTaps.size(); ++index) {
-        const auto address = spreadData + 8 + 6 * index;
+        const auto address = spreadData + offset + 8 + 6 * index;
         const auto processor = read(address, 1);
         if (processor >= slaves.size()) throw std::runtime_error("Invalid Large Hall tap route");
         hallTaps[index] = {
@@ -46,14 +38,13 @@ void Controller::loadHallControls(const rom::Images& images) {
             static_cast<std::uint16_t>(read(address + 2, 2)), static_cast<std::uint16_t>(read(address + 4, 2))};
     }
     for (unsigned index = 0; index < hallMixRoutes.size(); ++index) {
-        const auto address = 0x09b438 + 4 * index;
+        const auto address = 0x09b438 + offset + 4 * index;
         hallMixRoutes[index] = {byte(address), byte(address + 1), byte(address + 2),
                                 static_cast<std::uint8_t>(index % 2)};
     }
-    for (unsigned index = 0; index < hallShapeRoutes.size(); ++index) {
-        const auto address = 0x09b4bc + 4 * index;
-        hallShapeRoutes[index] = {byte(address), byte(address + 1), byte(address + 2), byte(address + 3)};
-    }
+    loadGainRoutes(hallMidRoutes, 0x09b450);
+    loadGainRoutes(hallBassRoutes, 0x09b46a);
+    loadGainRoutes(hallShapeRoutes, 0x09b4bc);
     for (unsigned index = 0; index < hallMixCurves.size(); ++index)
         for (unsigned point = 0; point < hallMixCurves[index].size(); ++point)
             hallMixCurves[index][point] = word(0x0a6c7c - 18 * index + 2 * point);
@@ -61,19 +52,23 @@ void Controller::loadHallControls(const rom::Images& images) {
         for (unsigned point = 0; point < hallShapeCurves[index].size(); ++point)
             hallShapeCurves[index][point] = word(0x0a6a2a + 18 * index + 2 * point);
     for (unsigned index = 0; index < hallEchoes.size(); ++index) {
-        const auto address = 0x09b4e4 + 10 * index;
+        const auto address = 0x09b4e4 + offset + 10 * index;
         hallEchoes[index] = {byte(address), byte(address + 1), byte(address + 8),
                             byte(address + 4), word(address + 2)};
     }
     for (unsigned index = 0; index < hallEchoLevels.size(); ++index)
         hallEchoLevels[index] = byte(0x0a6cd0 + index);
     for (unsigned index = 0; index < hallFilters.size(); ++index) {
-        const auto address = 0x09b522 + 18 * (index / 2) + 8 * (index % 2);
+        const auto address = 0x09b522 + offset + 18 * (index / 2) + 8 * (index % 2);
         hallFilters[index] = {byte(address), byte(address + 1), byte(address + 2),
                               byte(address + 5), byte(address + 6)};
     }
-    for (unsigned index = 0; index < hallDiffusionRoutes.size(); ++index) {
-        const auto address = 0x09b558 + 10 * index;
+    constexpr unsigned diffusionRoutes = 0x09b558;
+    hallDiffusionCount = byte(diffusionRoutes + offset - 2);
+    if (!hallDiffusionCount || hallDiffusionCount > hallDiffusionRoutes.size())
+        throw std::runtime_error("Invalid Hall diffusion route count");
+    for (unsigned index = 0; index < hallDiffusionCount; ++index) {
+        const auto address = diffusionRoutes + offset + 10 * index;
         hallDiffusionRoutes[index] = {
             {byte(address), byte(address + 1), byte(address + 2), byte(address + 7), byte(address + 8)},
             byte(address + 4), byte(address + 5)};
@@ -87,7 +82,7 @@ void Controller::loadHallControls(const rom::Images& images) {
         if (hallBassFactors[index] == 0) throw std::runtime_error("Invalid Large Hall bass factor");
     }
     for (unsigned index = 0; index < hallDecayTaps.size(); ++index) {
-        const auto address = 0x09b588 + 10 * index;
+        const auto address = diffusionRoutes + offset + 10 * hallDiffusionCount + 8 + 10 * index;
         const auto low = byte(address + 4), high = byte(address + 5);
         hallDecayTaps[index] = {byte(address), {static_cast<std::uint8_t>(index % 3), byte(address + 1),
                                 byte(address + 2), low, high, byte(address + 7), byte(address + 8), low, high}};
@@ -155,7 +150,7 @@ void Controller::appendHallFilter(unsigned parameter, bool startup) {
 
 void Controller::appendHallDiffusion(bool startup) {
     const auto position = hallPosition(hallDiffusion) * 256 / 100;
-    for (const auto& route : hallDiffusionRoutes) {
+    for (const auto& route : std::span(hallDiffusionRoutes).first(hallDiffusionCount)) {
         const auto& filter = route.filter;
         const auto gain = std::min(position * route.scale, unsigned{route.limit} << 6) << 2;
         appendZ80(filter.processor, startup ? 0x1e : 0x1d,
@@ -177,12 +172,8 @@ double Controller::hallMidCoefficient() const noexcept {
 }
 
 void Controller::appendHallMid(bool startup) {
-    constexpr std::array<HallGainRoute, 6> routes{{
-        {0, 0x10, 0x82, 0}, {0, 0x1f, 0x82, 0}, {0, 0x27, 0x82, 0},
-        {1, 0x0e, 0xa2, 0}, {1, 0x1d, 0x82, 0}, {1, 0x25, 0x82, 0}
-    }};
     const auto gain = static_cast<unsigned>(hallMidCoefficient() * 65535);
-    for (const auto& route : routes)
+    for (const auto& route : hallMidRoutes)
         appendHallGain(route.processor, startup ? 0x0c : 0x0b, route.slot, route.format, gain);
 }
 
@@ -196,9 +187,10 @@ void Controller::appendHallBass(bool startup) {
     const double midGain = middle;
     const double correction = std::pow(10.0, -3.0 * numerator / bassTime) / (midGain * midGain) - midGain;
     const auto gain = static_cast<unsigned>(std::min(65535.0, std::abs(correction) * 65535));
-    const std::uint8_t format = correction < 0 ? 0x22 : 0x02;
-    appendHallGain(0, startup ? 0x0a : 0x09, 0x21, format, gain);
-    appendHallGain(1, startup ? 0x0a : 0x09, 0x1f, format, gain);
+    for (const auto& route : hallBassRoutes) {
+        const auto format = static_cast<std::uint8_t>(route.format | (correction < 0 ? 0x20 : 0));
+        appendHallGain(route.processor, startup ? 0x0a : 0x09, route.slot, format, gain);
+    }
 }
 
 void Controller::appendHallDecay(bool startup, bool configureTaps) {
@@ -218,7 +210,7 @@ void Controller::appendHallDecay(bool startup, bool configureTaps) {
                   static_cast<std::uint8_t>(tenths), static_cast<std::uint8_t>(rt * 4)});
 }
 
-void Controller::appendHallStandby(unsigned firstProcessor) {
+void Controller::appendStandby(unsigned firstProcessor) {
     for (unsigned processor : {firstProcessor, 1u - firstProcessor}) {
         appendZ80(processor, 0x1f, {});
         appendZ80(processor, 0x1a, {});
@@ -233,10 +225,12 @@ void Controller::appendHallSetup() {
     appendZ80(1, 0x10, {0x02, 0x1d}, 2);
     appendZ80(0, 0x10, {0x4c, 0x18}, 2);
     appendZ80(1, 0x10, {0x4e, 0x19}, 2);
-    appendZ80(0, 0x10, {0x10, 0x11}, 2);
-    appendZ80(0, 0x10, {0x3e, 0x11}, 2);
-    appendZ80(1, 0x10, {0x0e, 0x10}, 2);
-    appendZ80(1, 0x10, {0x3c, 0x10}, 2);
+    const std::uint8_t wetLeft = nativeFamily == ControlFamily::RoomPlate ? 0x3a : 0x3e;
+    const std::uint8_t wetRight = nativeFamily == ControlFamily::RoomPlate ? 0x38 : 0x3c;
+    appendZ80(0, 0x10, {hallMidRoutes[0].slot, 0x11}, 2);
+    appendZ80(0, 0x10, {wetLeft, 0x11}, 2);
+    appendZ80(1, 0x10, {hallMidRoutes[3].slot, 0x10}, 2);
+    appendZ80(1, 0x10, {wetRight, 0x10}, 2);
     const auto size = hallSizeScale();
     const auto secondaryScale = 2 * size - 16;
     for (unsigned processor = 0; processor < slaves.size(); ++processor) {
@@ -272,10 +266,11 @@ void Controller::loadLargeHall(const rom::Images& images) {
 #ifndef LEX480_HALL_RESET_PROBE
     throw std::runtime_error("Large Hall requires support for clocked HSP reset");
 #endif
-    const auto stock = hallFactoryRecord(images);
-    record.assign(stock.begin(), stock.end());
-    faderWords = hallWordLimits.size();
-    loadHallControls(images);
+    if (faderWords != hallWordLimits.size())
+        throw std::runtime_error("Invalid Large Hall V4.10 factory record");
+    const bool roomPlate = nativeFamily == ControlFamily::RoomPlate;
+    const unsigned offset = roomPlate ? 0x15ea : 0;
+    loadHallControls(images, offset);
     const auto hostRom = std::span(images.host);
     const auto romData = [hostRom](unsigned address, unsigned size) {
         return hostRom.subspan(address - rom::base, size);
@@ -284,15 +279,15 @@ void Controller::loadLargeHall(const rom::Images& images) {
         std::copy_n(romData(address, data.size()).begin(), data.size(), data.begin());
     };
     copy(0x08b336, hallStandby);
-    copy(0x09abcc, hallPrograms[0]);
-    copy(0x09adb6, hallPrograms[1]);
-    copy(0x09b420, hallSizeRoutes[0]);
-    copy(0x09b42c, hallSizeRoutes[1]);
+    copy(roomPlate ? 0x09c286 : 0x09abcc, hallPrograms[0]);
+    copy(roomPlate ? 0x09c470 : 0x09adb6, hallPrograms[1]);
+    copy(0x09b420 + offset, hallSizeRoutes[0]);
+    copy(0x09b42c + offset, hallSizeRoutes[1]);
     for (unsigned processor : {1u, 0u}) {
         slaves[processor].cpu.resetZ80(images.z80);
         settleZ80(processor);
     }
-    appendHallStandby(1);
+    appendStandby(1);
     appendHallSetup();
     const auto idlePass = [&](unsigned processor) {
         advanceSlave<true>(processor, slaves[processor].tick + 1);
@@ -338,7 +333,7 @@ void Controller::appendHallRestart() {
     if (size == activeHallSize) return;
     activeHallSize = size;
     hallPeakSubscribers = 0;
-    appendHallStandby(0);
+    appendStandby(0);
     if (nativeCommandCount == nativeCommands.size()) {
         fail("Native Z80 command buffer exceeded");
         return;
@@ -389,7 +384,7 @@ void Controller::appendHallTapAddresses(bool startup) {
 }
 
 bool Controller::editLargeHall() {
-    if (largeHallMode != Lex480LargeHallMode::Native) return false;
+    if (!usesHallControl()) return false;
     const auto parameter = current.parameter;
     switch (parameter) {
     case hallSize: appendHallRestart(); break;
