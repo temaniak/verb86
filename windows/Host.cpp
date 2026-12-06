@@ -130,7 +130,7 @@ void render(juce::AudioPluginInstance& p, int index, const char* input, const ch
 }
 
 // Set only the routing field of our plug-in's own saved VST3 component state.
-juce::MemoryBlock withRouting(const juce::MemoryBlock& original, lex480::Routing route) {
+juce::MemoryBlock withRouting(const juce::MemoryBlock& original, lex480::Routing route, bool previousState = false) {
     auto state = juce::AudioProcessor::getXmlFromBinary(original.getData(), static_cast<int>(original.getSize()));
     require(state && state->hasTagName("VST3PluginState"), "Invalid VST3 wrapper state");
     auto* component = state->getChildByName("IComponent");
@@ -138,8 +138,24 @@ juce::MemoryBlock withRouting(const juce::MemoryBlock& original, lex480::Routing
     require(component && payload.fromBase64Encoding(component->getAllSubText()) && payload.getSize() >= 24,
             "Missing verb86 component state");
     auto* bytes = static_cast<std::uint8_t*>(payload.getData());
-    require(juce::ByteOrder::littleEndianInt(bytes) == 0x56423832, "Unexpected verb86 component state version");
+    const auto version = juce::ByteOrder::littleEndianInt(bytes);
+    require(version == 0x56423832 || version == 0x56423833, "Unexpected verb86 component state version");
     std::memcpy(bytes + sizeof(std::uint32_t), &route, sizeof(route));
+    if (previousState && version == 0x56423833) {
+        // JUCE stores its bypass data after the verb86 session. Remove Wet
+        // from the session and leave the wrapper bytes in place.
+        constexpr std::string_view magic = "JUCEPrivateData";
+        const auto trailer = magic.size() + 2 * sizeof(std::uint64_t);
+        const auto length = payload.getSize();
+        require(length >= trailer + 28 &&
+                std::memcmp(bytes + length - magic.size(), magic.data(), magic.size()) == 0,
+                "Missing JUCE state trailer");
+        const auto privateSize = juce::ByteOrder::littleEndianInt64(bytes + length - magic.size() - sizeof(std::uint64_t));
+        require(privateSize <= length - trailer - 28, "Invalid JUCE state trailer");
+        const std::uint32_t previous = 0x56423832;
+        std::memcpy(bytes, &previous, sizeof(previous));
+        payload.removeSection(length - trailer - privateSize - sizeof(previous), sizeof(previous));
+    }
     component->deleteAllChildElements();
     component->addTextElement(payload.toBase64Encoding());
     juce::MemoryBlock changed;
@@ -153,8 +169,8 @@ void dualMachines(juce::AudioPluginInstance& p) {
     using Signal = std::vector<float>;
     struct Output { Signal main, aux; };
     Signal input(2 * frames);
-    input[2*512] = .25f;
-    input[2*2048+1] = -.1875f;
+    input[2*512] = .2512345f;
+    input[2*2048+1] = -.1876543f;
     input[2*18176] = -.25f;
 
     p.prepareToPlay(rate, block);
@@ -216,14 +232,64 @@ void dualMachines(juce::AudioPluginInstance& p) {
     std::move_backward(aligned.begin(), aligned.end()-2, aligned.end());
     aligned[0] = aligned[1] = 0;
     const auto cascadeOut = render(input);
-    require(cascadeOut.main == cascadeReference && cascadeOut.aux == aligned, "VST3 Cascade routing differs");
+    require(cascadeOut.main == cascadeReference && cascadeOut.aux == aligned &&
+            cascadeOut.main != aligned && cascadeOut.main != delay, "VST3 Cascade routing differs");
+
+    setState(original);
+    recall(p, 0, block);
+    const auto reverseReference = render(delay).main;
+    setState(cascade);
+    recall(p, 1, block);
+    juce::MemoryBlock reverseSettings;
+    p.getStateInformation(reverseSettings);
+    p.releaseResources();
+    setState(withRouting(reverseSettings, {Configuration::Cascade, lex480::Monitor::Main, 1}));
+    recall(p, 0, block);
+    const auto reverse = render(input);
+    require(reverse.main == reverseReference && reverse.main != cascadeOut.main,
+            "VST3 Double Delay into Hall differs from the serial reference");
+
+    auto& wet = parameter(p, 247);
+    require(wet.getName(256) == "Global Dry/Wet" && wet.getDefaultValue() == 1.0f, "VST3 wet parameter contract");
+    auto latencyDry = dry;
+    std::move_backward(latencyDry.begin(), latencyDry.end()-2, latencyDry.end());
+    latencyDry[0] = latencyDry[1] = 0;
+    const auto setWet = [&](float value) {
+        wet.setValueNotifyingHost(value);
+        juce::AudioBuffer<float> silent(4, block);
+        juce::MidiBuffer midi;
+        silent.clear();
+        p.processBlock(silent, midi);
+    };
+    setState(cascade);
+    p.prepareToPlay(rate, block);
+    setWet(0.0f);
+    const auto dryOut = render(input);
+    require(dryOut.main == latencyDry && dryOut.aux == latencyDry, "VST3 direct input or latency differs");
+    setState(cascade);
+    p.prepareToPlay(rate, block);
+    setWet(0.5f);
+    juce::MemoryBlock half;
+    p.getStateInformation(half);
+    setWet(0.81f);
+    p.releaseResources();
+    setState(half);
+    p.prepareToPlay(rate, block);
+    const auto blended = render(input);
+    for (unsigned i = 0; i < latencyDry.size(); ++i)
+        require(blended.main[i] == .5f * (latencyDry[i] + cascadeOut.main[i]) &&
+                blended.aux[i] == .5f * (latencyDry[i] + cascadeOut.aux[i]), "VST3 global blend or recall differs");
+    setState(withRouting(half, {Configuration::Cascade}, true));
+    p.prepareToPlay(rate, block);
+    const auto old = render(input);
+    require(old.main == cascadeOut.main && old.aux == cascadeOut.aux, "VST3 older session did not restore full Wet");
 
     setState(saved);
     p.prepareToPlay(rate, block);
     require(p.getCurrentProgram() == 1, "VST3 session did not restore the selected machine");
     const auto restored = render(input);
     require(restored.main == splitOut.main && restored.aux == splitOut.aux, "VST3 session changed the routed signal");
-    std::cout << "Dual VST3 passed: enabled Aux, Stereo Split, Cascade, MACH focus and state recall." << std::endl;
+    std::cout << "Dual VST3 passed: both cascade orders, Main/Aux, focus, global Dry/Wet, current and previous recall." << std::endl;
 }
 
 void stateRecall(juce::AudioPluginInstance& p) {

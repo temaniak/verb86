@@ -510,14 +510,15 @@ static NSData* editorPNG(NSView* view) {
     return [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
 
-static void peerEvent(NSView* wrapper, NSView* peer, NSEventType type, CGFloat designX, CGFloat designY) {
+static void peerEvent(NSView* wrapper, NSView* peer, NSEventType type, CGFloat designX, CGFloat designY,
+                      NSInteger clickCount = 1) {
     const auto size = wrapper.bounds.size;
     const auto scale = std::min(size.width / 768, size.height / 512);
     const auto point = NSMakePoint((size.width - 768 * scale) / 2 + scale * designX,
                                    (size.height - 512 * scale) / 2 + scale * designY);
     NSEvent* event = [NSEvent mouseEventWithType:type location:[wrapper convertPoint:point toView:nil]
         modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:wrapper.window.windowNumber
-        context:nil eventNumber:0 clickCount:1 pressure:1];
+        context:nil eventNumber:0 clickCount:clickCount pressure:1];
     switch (type) {
     case NSEventTypeLeftMouseDown: [peer mouseDown:event]; break;
     case NSEventTypeLeftMouseDragged: [peer mouseDragged:event]; break;
@@ -577,6 +578,77 @@ static void chooseJuceMenuItem(NSView* peer, NSString* title, bool settle = true
     if (!item) std::fprintf(stderr, "Could not find JUCE menu item %s\n", title.UTF8String);
     require(item && [item accessibilityPerformPress], "Choose the item from JUCE's native accessibility tree");
     if (settle) pumpUI(.12);
+}
+
+static void auditRoutingAndMix(AudioUnit au, NSView* view, NSView* peer, NSString* folder) {
+    constexpr AudioUnitParameterID wetID = 247;
+    float initial = -1;
+    if (AudioUnitGetParameter(au, wetID, kAudioUnitScope_Global, 0, &initial) != noErr) return;
+    require(initial == 100, "New session starts fully Wet");
+    const auto editorState = [&] {
+        lex480::EditorState state{};
+        UInt32 bytes = sizeof(state);
+        require(AudioUnitGetProperty(au, lex480::editorStateProperty, kAudioUnitScope_Global, 0, &state, &bytes) == noErr,
+                "Read selected machine");
+        return state;
+    };
+    const auto aPreset = presetNumber(au);
+    const auto ownMix = parameter(au, 19);
+    const lex480::Routing split{lex480::Configuration::StereoSplit, lex480::Monitor::Aux, 1};
+    require(AudioUnitSetProperty(au, lex480::routingProperty, kAudioUnitScope_Global, 0, &split, sizeof(split)) == noErr,
+            "Set Split with Aux monitored");
+    const auto bPreset = presetNumber(au);
+    require(bPreset != aPreset, "A and B carry different presets for the editor test");
+    pumpUI(.16);
+    clickPeer(view, peer, 105, 207);
+    chooseJuceMenuItem(peer, @"Cascade");
+    const auto cascade = editorState();
+    require(cascade.route.mode == lex480::Configuration::Cascade && cascade.route.monitor == lex480::Monitor::Main &&
+            cascade.machine == 1, "Entering Cascade did not pick Main and keep the selected B editor");
+    clickPeer(view, peer, 375, 207);
+    chooseJuceMenuItem(peer, @"Aux · A");
+    require(editorState().route.monitor == lex480::Monitor::Aux, "The editor did not monitor the A tap");
+    clickPeer(view, peer, 375, 207);
+    chooseJuceMenuItem(peer, @"Main · A → B");
+
+    clickPeer(view, peer, 218, 207);
+    require(editorState().machine == 0 && presetNumber(au) == aPreset && parameter(au, 19) == ownMix,
+            "A button changed the selected program or lost its own Mix");
+    clickPeer(view, peer, 271, 207);
+    require(editorState().machine == 1 && presetNumber(au) == bPreset &&
+            editorState().route.monitor == lex480::Monitor::Main, "B button changed the signal route or lost the B program");
+
+    clickPeer(view, peer, 463, 30);
+    require(parameter(au, wetID) == 99, "Global minus button did not make a one-percent step");
+    clickPeer(view, peer, 603, 30);
+    require(parameter(au, wetID) == 100, "Global plus button did not make a one-percent step");
+    peerEvent(view, peer, NSEventTypeLeftMouseDown, 533, 30);
+    peerEvent(view, peer, NSEventTypeLeftMouseDragged, 533, 90);
+    peerEvent(view, peer, NSEventTypeLeftMouseUp, 533, 90);
+    require(std::abs(parameter(au, wetID) - 70.0f) <= 1, "Dragging the Global Dry/Wet number did not change it");
+
+    peerEvent(view, peer, NSEventTypeLeftMouseDown, 533, 30, 2);
+    peerEvent(view, peer, NSEventTypeLeftMouseUp, 533, 30, 2);
+    const auto press = [&](NSString* characters, unsigned short key) {
+        auto* event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:view.window.windowNumber context:nil
+            characters:characters charactersIgnoringModifiers:characters isARepeat:NO keyCode:key];
+        [peer keyDown:event];
+        pumpUI(.035);
+    };
+    press(@"3", 20);
+    press(@"7", 26);
+    press(@"\r", 36);
+    require(parameter(au, wetID) == 37, "Double-click and numeric entry did not set Global Dry/Wet to 37%");
+    clickPeer(view, peer, 218, 207);
+    require(editorState().machine == 0 && parameter(au, 19) == ownMix && parameter(au, wetID) == 37,
+            "Global mix or A/B focus altered the algorithm's Mix");
+    require([editorPNG(view) writeToFile:[folder stringByAppendingPathComponent:@"cascade-a.png"] atomically:YES],
+            "Save Cascade with Machine A and the editable mix");
+    clickPeer(view, peer, 271, 207);
+    require([editorPNG(view) writeToFile:[folder stringByAppendingPathComponent:@"cascade-b.png"] atomically:YES],
+            "Save Cascade with Machine B");
+    std::puts("JUCE cascade: Main selected from Aux, A/B recall, full labels, 1% steps, mouse drag and numeric entry.");
 }
 
 static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version, bool masteringOnly = false) {
@@ -732,6 +804,7 @@ static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version, bo
             "JUCE Kill Dry restores the Mix display");
 
     require([editorPNG(view) writeToFile:[folder stringByAppendingPathComponent:@"larc-preview.png"] atomically:YES], "Save the JUCE editor preview");
+    auditRoutingAndMix(au, view, peer, folder);
     [NSNotificationCenter.defaultCenter removeObserver:observer];
     [view removeFromSuperview];
     [window close];

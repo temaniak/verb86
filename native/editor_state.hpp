@@ -17,5 +17,6 @@ struct EditorState {
     Routing route;
     std::uint8_t machine = 0;
     bool separateAux = false;
+    std::uint8_t wetMix = 100;
 };
 }

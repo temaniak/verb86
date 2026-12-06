@@ -111,7 +111,11 @@ def compare(reference, candidate, rom, out, jobs, prime_prepared=None, frequency
             expected.append(row)
         elif fields[0] != "parameter":
             expected.append(f"reserved\t{index}\tUnavailable")
-    if candidate_menu.splitlines() != expected:
+    candidate_rows = candidate_menu.splitlines()
+    new_parameter = [row for row in candidate_rows if row.startswith("parameter\t") and row.split("\t")[2] == "247"]
+    wet_ids_and_names = [row.split("\t", 4)[:4] for row in new_parameter]
+    wanted_wet = [["parameter", str(i), "247", "Global Dry/Wet"] for i, _ in active]
+    if wet_ids_and_names != wanted_wet or [row for row in candidate_rows if row not in new_parameter] != expected:
         raise ValueError("Candidate factory availability, Program indices or live parameter metadata differs")
     signal = stimulus()
     with tempfile.TemporaryDirectory(prefix="verb86-au-ab-") as name:
@@ -164,7 +168,7 @@ def compare(reference, candidate, rom, out, jobs, prime_prepared=None, frequency
                   architectures=subprocess.check_output(["lipo", "-archs", binary], text=True).split(),
                   host_architecture=os.uname().machine, rate=RATE, block=BLOCK, stimulus_sha256=digest(signal.tobytes()),
                   parameter_contract_sha256=digest(candidate_menu.encode()),
-                  exposed_parameter_ids=sorted(set.union(*(ids[i] for i, _ in active))),
+                  exposed_parameter_ids=sorted(set.union({247}, *(ids[i] for i, _ in active))),
                   program_positions=len(catalog), reserved_programs={i: p["slot"] for i, p in closed.items()},
                   banks=len(banks), algorithms=len(layouts), pages=sum(map(len, layouts.values())), resources_compared=len(paths),
                   catalog_count=len(active), passed=sum(p["passed"] for p in programs), programs=programs)

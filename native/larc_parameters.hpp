@@ -59,6 +59,28 @@ constexpr unsigned otherMasteringLevel(unsigned id) noexcept {
 }
 #endif
 
+inline constexpr unsigned globalMix = controls.size() + 2;
+inline constexpr unsigned fullWet = 100;
+inline constexpr char globalMixName[] = "Global Dry/Wet";
+
+inline unsigned wetMixWord(float percent) noexcept {
+    return percent >= 0.0f && percent <= fullWet ? static_cast<unsigned>(percent + 0.5f) : invalid;
+}
+
+inline unsigned wetMixFromText(std::string_view text) noexcept {
+    while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+    while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+    if (!text.empty() && text.back() == '%') text.remove_suffix(1);
+    while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+    if (text.empty() || text.size() > 3) return invalid;
+    unsigned percent = 0;
+    for (const char digit : text) {
+        if (digit < '0' || digit > '9') return invalid;
+        percent = percent * 10 + static_cast<unsigned>(digit - '0');
+    }
+    return percent <= fullWet ? percent : invalid;
+}
+
 constexpr bool wetDryMix(const Control& control) noexcept {
     if (control.board != 0) return false;
     switch (control.family) {

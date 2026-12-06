@@ -304,12 +304,16 @@ OSStatus propertyInfo(void* instance, AudioUnitPropertyID property, AudioUnitSco
         }
         break;
     case kAudioUnitProperty_ParameterList: {
-        std::array<AudioUnitParameterID, parameters.size()> visible;
-        if (global(scope)) bytes = unit.listFaders(visible);
+        std::array<AudioUnitParameterID, parameters.size() + 1> visible;
+        if (global(scope)) bytes = unit.listParameters(visible);
         break;
     }
     case kAudioUnitProperty_ParameterInfo:
-        if (global(scope) && unit.hasFader(element)) bytes = sizeof(AudioUnitParameterInfo);
+        if (global(scope) && (unit.hasFader(element)
+#ifdef LEX480_FACTORY_REVERBS
+                              || element == larc::globalMix
+#endif
+                              )) bytes = sizeof(AudioUnitParameterInfo);
         break;
     case kAudioUnitProperty_ParameterValueStrings:
         if (global(scope) && unit.hasFader(element) && larc::controls[element].unit == kAudioUnitParameterUnit_Indexed)
@@ -395,9 +399,8 @@ bool restoreClassInfo(Unit& unit, CFDictionaryRef dictionary) {
     if (!blob || CFGetTypeID(blob) != CFDataGetTypeID()) return false;
     const auto data = static_cast<CFDataRef>(blob);
     Session state;
-    if (CFDataGetLength(data) != sizeof(state)) return false;
-    std::memcpy(&state, CFDataGetBytePtr(data), sizeof(state));
-    return restoreSession(unit, state);
+    return decodeSession(state, CFDataGetBytePtr(data), static_cast<std::size_t>(CFDataGetLength(data))) &&
+        restoreSession(unit, state);
 }
 #endif
 
@@ -440,6 +443,7 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         state.token = unit.bank.desired(board);
         state.preset = factory::presets[factory::Bank::index(board, state.token)].au.presetNumber;
         state.killDry = unit.dryKilled(board, state.route.mode);
+        state.wetMix = static_cast<std::uint8_t>(unit.wetMix.load());
 #ifdef LEX480_PITCH_FADERS
         if (Unit::isPitch(board, state.token)) state.pitchSteps = unit.pitchSteps(board, state.token);
 #endif
@@ -498,8 +502,8 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     case kAudioUnitProperty_Latency: return copyProperty(data, size, lex480::latency(unit.routing.load().mode) / sampleRate);
     case kAudioUnitProperty_TailTime: return copyProperty(data, size, tailSeconds(unit));
     case kAudioUnitProperty_ParameterList: {
-        std::array<AudioUnitParameterID, parameters.size()> visible;
-        const auto bytes = unit.listFaders(visible);
+        std::array<AudioUnitParameterID, parameters.size() + 1> visible;
+        const auto bytes = unit.listParameters(visible);
         if (!data || !size || *size < bytes) return kAudioUnitErr_InvalidPropertyValue;
         std::memcpy(data, visible.data(), bytes);
         *size = bytes;
@@ -507,6 +511,16 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     }
     case kAudioUnitProperty_ParameterInfo: {
         AudioUnitParameterInfo info{};
+#ifdef LEX480_FACTORY_REVERBS
+        if (element == larc::globalMix) {
+            std::strcpy(info.name, larc::globalMixName);
+            info.unit = kAudioUnitParameterUnit_Percent;
+            info.maxValue = info.defaultValue = larc::fullWet;
+            info.flags = kAudioUnitParameterFlag_IsReadable | kAudioUnitParameterFlag_IsWritable |
+                         kAudioUnitParameterFlag_ValuesHaveStrings;
+            return copyProperty(data, size, info);
+        }
+#endif
         const auto& c = larc::controls[element];
         std::strcpy(info.name, c.name);
         info.unit = c.unit;
@@ -593,6 +607,15 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         if (!data || !size || *size < sizeof(AudioUnitParameterStringFromValue)) return kAudioUnitErr_InvalidPropertyValue;
         auto& text = *static_cast<AudioUnitParameterStringFromValue*>(data);
         const auto id = text.inParamID;
+#ifdef LEX480_FACTORY_REVERBS
+        if (id == larc::globalMix) {
+            const auto percent = text.inValue ? larc::wetMixWord(*text.inValue) : unit.wetMix.load();
+            if (percent == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
+            text.outString = CFStringCreateWithFormat(nullptr, nullptr, CFSTR("%u %%"), percent);
+            *size = sizeof(text);
+            return text.outString ? OSStatus{noErr} : OSStatus{kAudio_MemFullError};
+        }
+#endif
         if (!unit.hasFader(id)) return kAudioUnitErr_InvalidParameter;
         const auto word = text.inValue ? parameterWord(unit, id, *text.inValue) : unit.publicWord(id);
         if (word == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
@@ -613,11 +636,22 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         if (!data || !size || *size < sizeof(AudioUnitParameterValueFromString)) return kAudioUnitErr_InvalidPropertyValue;
         auto& request = *static_cast<AudioUnitParameterValueFromString*>(data);
         const auto id = request.inParamID;
+#ifdef LEX480_FACTORY_REVERBS
+        if (id != larc::globalMix && !unit.hasFader(id)) return kAudioUnitErr_InvalidParameter;
+#else
         if (!unit.hasFader(id)) return kAudioUnitErr_InvalidParameter;
+#endif
         char text[64];
         if (!request.inString || !CFStringGetCString(request.inString, text, sizeof(text), kCFStringEncodingASCII))
             return kAudioUnitErr_InvalidParameterValue;
 #ifdef LEX480_FACTORY_REVERBS
+        if (id == larc::globalMix) {
+            const auto percent = larc::wetMixFromText(text);
+            if (percent == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
+            request.outValue = static_cast<float>(percent);
+            *size = sizeof(request);
+            return noErr;
+        }
         if (id == program) {
             for (unsigned i = 0; i < factory::presets.size(); ++i) {
                 if (factory::available(factory::presets[i]) &&
@@ -737,14 +771,17 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     return noErr;
 }
 
-bool validParameter(const Unit& unit, AudioUnitParameterID id, AudioUnitScope scope, AudioUnitElement element) {
-    return global(scope) && element == 0 && unit.hasFader(id);
-}
-
 OSStatus getParameter(void* instance, AudioUnitParameterID id, AudioUnitScope scope, AudioUnitElement element,
                       AudioUnitParameterValue* result) {
     const auto& unit = *static_cast<Unit*>(instance);
-    if (!validParameter(unit, id, scope, element) || !result) return kAudioUnitErr_InvalidParameter;
+    if (!global(scope) || element != 0 || !result) return kAudioUnitErr_InvalidParameter;
+#ifdef LEX480_FACTORY_REVERBS
+    if (id == larc::globalMix) {
+        *result = static_cast<float>(unit.wetMix.load(std::memory_order_relaxed));
+        return noErr;
+    }
+#endif
+    if (!unit.hasFader(id)) return kAudioUnitErr_InvalidParameter;
     const auto word = unit.publicWord(id);
     *result = larc::auValue(id, word);
     return noErr;
@@ -753,8 +790,16 @@ OSStatus getParameter(void* instance, AudioUnitParameterID id, AudioUnitScope sc
 OSStatus setParameter(void* instance, AudioUnitParameterID id, AudioUnitScope scope, AudioUnitElement element,
                       AudioUnitParameterValue value, UInt32 offset) {
     auto& unit = *static_cast<Unit*>(instance);
-    if (!global(scope) || element != 0 || offset != 0 || id >= parameters.size())
-        return kAudioUnitErr_InvalidParameter;
+    if (!global(scope) || element != 0 || offset != 0) return kAudioUnitErr_InvalidParameter;
+#ifdef LEX480_FACTORY_REVERBS
+    if (id == larc::globalMix) {
+        const auto percent = larc::wetMixWord(value);
+        if (percent == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
+        unit.wetMix.store(percent, std::memory_order_relaxed);
+        return noErr;
+    }
+#endif
+    if (id >= parameters.size()) return kAudioUnitErr_InvalidParameter;
     const auto route = unit.routing.load();
     const auto machine = unit.machineFor(id, route);
     const auto token = unit.tokenForMachine(machine);
@@ -780,10 +825,18 @@ OSStatus schedule(void* instance, const AudioUnitParameterEvent* events, UInt32 
     std::array<ScheduledEdit, maxScheduled> staged;
     for (unsigned i = 0; i < count; ++i) {
         const auto& event = events[i];
-        if (!global(event.scope) || event.element != 0 || event.parameter >= parameters.size() ||
-            event.eventType != kParameterEvent_Immediate ||
+        if (!global(event.scope) || event.element != 0 || event.eventType != kParameterEvent_Immediate ||
             event.eventValues.immediate.bufferOffset >= unit.host.limit) return kAudioUnitErr_InvalidParameter;
         const auto id = event.parameter;
+#ifdef LEX480_FACTORY_REVERBS
+        if (id == larc::globalMix) {
+            const auto percent = larc::wetMixWord(event.eventValues.immediate.value);
+            if (percent == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
+            staged[i] = {event.eventValues.immediate.bufferOffset, id, percent, 0, 0};
+            continue;
+        }
+#endif
+        if (id >= parameters.size()) return kAudioUnitErr_InvalidParameter;
         unsigned machine = unit.machineFor(id, route);
         if (!unit.hasFader(machine, id)) return kAudioUnitErr_InvalidParameter;
         const auto word = parameterWord(unit, machine, id, event.eventValues.immediate.value);
@@ -862,10 +915,20 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
         unit.pcmIn[2*i+1] = pcm(right[i * stride]);
     }
     if (!renderAudio(unit, frames, route.mode)) return kAudioUnitErr_CannotDoInCurrentContext;
+#ifdef LEX480_FACTORY_REVERBS
+    for (unsigned i = 0; i < frames; ++i) {
+        const auto result = mixOutput(unit, route, unit.host.outputCount == 2, i, left[i * stride], right[i * stride]);
+        main[2*i] = result.main[0];
+        main[2*i+1] = result.main[1];
+        aux[2*i] = result.aux[0];
+        aux[2*i+1] = result.aux[1];
+    }
+#else
     for (unsigned i = 0; i < 2 * frames; ++i) {
         main[i] = monitorSample(unit.pcmOut[i], unit.pcmAux[i], route, unit.host.outputCount == 2);
         aux[i] = unit.pcmAux[i] / pcmScale;
     }
+#endif
     return noErr;
 }
 

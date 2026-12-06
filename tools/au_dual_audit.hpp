@@ -31,17 +31,18 @@ void setRouting(ProbeInstance& unit, lex480::Routing route) {
 int auditDualMachines(const char* binary) {
     using lex480::Configuration;
     using lex480::Monitor;
-    constexpr unsigned block = 128, frames = 48000;
+    constexpr unsigned block = 128, frames = 48000, mixID = 247;
     auto factory = factoryFor(binary, false);
     const AudioComponentDescription desc{code('a','u','f','x'), code('V','b','8','6'), code('N','k','S','f'), 0, 0};
     std::vector<float> original(2 * frames);
-    original[2*512] = .25f;
-    original[2*2048+1] = -.1875f;
+    original[2*512] = .2512345f;
+    original[2*2048+1] = -.1876543f;
     original[2*18176] = -.25f;
     original[2*20096+1] = .1875f;
 
     const auto run = [&](lex480::Routing route, unsigned positionA, unsigned positionB, const std::vector<float>& input,
-                         bool editA = false, bool twoBuses = true, bool recall = false, bool scheduled = false) {
+                         bool editA = false, bool twoBuses = true, bool recall = false, bool scheduled = false,
+                         unsigned wet = 100, bool previousState = false) {
         ProbeInstance unit(factory, desc, false);
         DualFixture fixture{input};
         AURenderCallbackStruct callback{DualFixture::read, &fixture};
@@ -59,11 +60,28 @@ int auditDualMachines(const char* binary) {
         setRouting(unit, route);
         check(unit.setParameter(1, positionA), "Load Machine A");
         if (editA) check(unit.setParameter(2, 50.0f), "Edit A Delay 1 L");
+        check(unit.setParameter(mixID, wet), "Set Global Dry/Wet");
 
         if (recall) {
+            const auto savedRoute = route;
             CFDictionaryRef saved = nullptr;
             UInt32 size = sizeof(saved);
             check(unit.getProperty(kAudioUnitProperty_ClassInfo, &saved, &size), "Save both machines");
+            if (previousState) {
+                const auto data = static_cast<CFDataRef>(CFDictionaryGetValue(saved, CFSTR(kAUPresetDataKey)));
+                requireDual(data && CFDataGetLength(data) >= 8, "Missing session payload");
+                const auto length = CFDataGetLength(data) - sizeof(UInt32);
+                auto old = CFDataCreateMutable(nullptr, length);
+                const UInt32 version = 0x56423832;
+                CFDataAppendBytes(old, reinterpret_cast<const UInt8*>(&version), sizeof(version));
+                CFDataAppendBytes(old, CFDataGetBytePtr(data) + sizeof(version), length - sizeof(version));
+                auto copy = CFDictionaryCreateMutableCopy(nullptr, 0, saved);
+                CFDictionarySetValue(copy, CFSTR(kAUPresetDataKey), old);
+                CFRelease(old);
+                CFRelease(saved);
+                saved = copy;
+            }
+            check(unit.setParameter(mixID, 81), "Change Dry/Wet before recall");
             check(unit.setParameter(1, 0), "Change A before recall");
             route.focus = 1;
             setRouting(unit, route);
@@ -73,7 +91,8 @@ int auditDualMachines(const char* binary) {
             check(status, "Restore both machines");
             size = sizeof(route);
             check(unit.getProperty(lex480::routingProperty, &route, &size), "Read restored routing");
-            requireDual(route.focus == 0 && route.mode == Configuration::StereoSplit, "Restore lost configuration or edit focus");
+            requireDual(route.focus == savedRoute.focus && route.mode == savedRoute.mode,
+                        "Restore lost configuration or edit focus");
         }
 
         check(unit.initialize(), "Initialize two machines");
@@ -81,6 +100,7 @@ int auditDualMachines(const char* binary) {
         UInt32 size = sizeof(state);
         check(unit.getProperty(lex480::editorStateProperty, &state, &size), "Read Machine A");
         requireDual(state.romReady, "Dual test requires the imported V4.10 ROM");
+        requireDual(state.wetMix == (previousState ? 100u : wet), "Global Dry/Wet did not round-trip");
         requireDual(state.machine == 0 && state.preset == (positionA == 0 ? 1 : 52), "A program selection differs");
         if (editA) {
             float delay = 0;
@@ -161,9 +181,37 @@ int auditDualMachines(const char* binary) {
     const auto cascade = run({Configuration::Cascade}, 1, 0, original);
     requireDual(cascade.main == run({Configuration::Single}, 0, 0, delay.main).main && cascade.aux == aligned,
                 "Cascade differs from a digital A to B connection with aligned Aux");
+    auto alignedHall = hall.main;
+    std::move_backward(alignedHall.begin(), alignedHall.end()-2, alignedHall.end());
+    alignedHall[0] = alignedHall[1] = 0;
+    const auto reverse = run({Configuration::Cascade}, 0, 1, original);
+    const auto reverseRef = run({Configuration::Single}, 1, 0, hall.main);
+    requireDual(reverse.main == reverseRef.main && reverse.aux == alignedHall &&
+                std::any_of(reverse.main.begin(), reverse.main.end(), [](float v) { return v != 0; }),
+                "Hall into Double Delay did not produce the chained signal");
+    requireDual(cascade.main != reverse.main && cascade.main != aligned && cascade.main != hall.main &&
+                std::any_of(cascade.main.begin(), cascade.main.end(), [](float v) { return v != 0; }),
+                "Cascade returned a single processor or silence");
+    const auto mainMonitor = run({Configuration::Cascade, Monitor::Main}, 1, 0, original, false, false);
+    const auto auxMonitor = run({Configuration::Cascade, Monitor::Aux}, 1, 0, original, false, false);
+    requireDual(mainMonitor.main == cascade.main && auxMonitor.main == cascade.aux,
+                "Stereo monitoring picked the wrong point in the cascade");
+
+    auto dry = original;
+    std::move_backward(dry.begin(), dry.end()-4, dry.end());
+    std::fill_n(dry.begin(), 4, 0.0f);
+    const auto dryOut = run({Configuration::Cascade}, 1, 0, original, false, true, true, false, 0);
+    requireDual(dryOut.main == dry && dryOut.aux == dry, "Global 0% lost input precision or used the wrong latency");
+    const auto blend = run({Configuration::Cascade}, 1, 0, original, false, true, true, false, 50);
+    for (unsigned i = 0; i < dry.size(); ++i)
+        requireDual(blend.main[i] == .5f * (dry[i] + cascade.main[i]) &&
+                    blend.aux[i] == .5f * (dry[i] + cascade.aux[i]), "Global mix entered the cascade or changed a DSP gain");
+    const auto old = run({Configuration::Cascade}, 1, 0, original, false, true, true, false, 50, true);
+    requireDual(old.main == cascade.main && old.aux == cascade.aux, "Older session did not restore full Wet");
+
     const auto mix = run({Configuration::StereoSplit, Monitor::Mix}, 1, 0, original, false, false);
     for (unsigned i = 0; i < mix.main.size(); ++i)
         requireDual(mix.main[i] == .5f * (split.main[i] + split.aux[i]), "Stereo monitor mix differs");
-    std::cout << "Dual AU passed: Main/Aux, MACH, independent edits and recall, all configurations, stereo monitor." << std::endl;
+    std::cout << "Dual AU passed: both cascade orders, Main/Aux, independent edits, global Dry/Wet, current and previous recall." << std::endl;
     return 0;
 }

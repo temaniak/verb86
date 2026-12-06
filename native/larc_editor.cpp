@@ -1,4 +1,5 @@
 #include "larc_editor.hpp"
+#include "larc_fader_names.hpp"
 #include "factory_availability.hpp"
 #include <algorithm>
 #include "larc_parameters.hpp"
@@ -73,11 +74,48 @@ int mixPercent(unsigned id, unsigned word) {
     return std::string_view(label) == "ALL EFFECTS" ? 100 : std::atoi(label);
 }
 
-double dryGain(unsigned id, unsigned word) {
-    return word == 0 ? 0.0 : std::pow(10.0, -std::strtod(larc::controls[id].labels[word] + 1, nullptr) / 20.0);
-}
+enum class Face { Key, Caption, Readout, ScreenLabel, ScreenKey, MenuRow, Machine, TwoLineKey };
 
-enum class Face { Key, Caption, Readout, ScreenLabel, ScreenKey, MenuRow };
+class MixReadout final : public juce::Label {
+public:
+    MixReadout() {
+        setEditable(false, true, false);
+        setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+        setTooltip("Drag up or down to adjust wet level. Double-click to enter a percentage.");
+        onEditorShow = [this] {
+            auto* input = getCurrentTextEditor();
+            input->setInputRestrictions(3, "0123456789");
+            input->setJustification(Justification::centred);
+            input->setText(juce::String(percent), false);
+            input->selectAll();
+        };
+        onTextChange = [this] {
+            const auto value = larc::wetMixFromText(getText().trim().toRawUTF8());
+            if (value != larc::invalid && changed) changed(value);
+            showPercent(percent);
+        };
+    }
+
+    void showPercent(unsigned value) {
+        percent = value;
+        if (!isBeingEdited()) setText(juce::String(value) + "% Wet", dontSendNotification);
+    }
+    std::function<void(unsigned)> changed;
+
+private:
+    void mouseDown(const juce::MouseEvent& event) override {
+        initialPercent = static_cast<int>(percent);
+        juce::Label::mouseDown(event);
+    }
+    void mouseDrag(const juce::MouseEvent& event) override {
+        if (!event.mods.isLeftButtonDown() || isBeingEdited() || !changed) return;
+        const auto next = std::clamp(initialPercent - event.getDistanceFromDragStartY() / 2,
+                                     0, static_cast<int>(larc::fullWet));
+        if (static_cast<unsigned>(next) != percent) changed(static_cast<unsigned>(next));
+    }
+    unsigned percent = larc::fullWet;
+    int initialPercent = larc::fullWet;
+};
 
 class PanelButton final : public juce::Button {
 public:
@@ -91,12 +129,14 @@ public:
 private:
     void paintButton(juce::Graphics& g, bool hover, bool down) override {
         const auto bounds = getLocalBounds();
-        const bool outline = face == Face::Key || face == Face::ScreenKey;
+        const bool outline = face == Face::Key || face == Face::ScreenKey ||
+                             face == Face::Machine || face == Face::TwoLineKey;
         const bool inScreen = face == Face::ScreenKey || face == Face::ScreenLabel;
-        auto textColor = (inScreen ? paper : ink).withMultipliedAlpha(isEnabled() ? 1.0f : .38f);
+        const bool activeMachine = face == Face::Machine && getToggleState();
+        auto textColor = (inScreen || activeMachine ? paper : ink).withMultipliedAlpha(isEnabled() ? 1.0f : .54f);
         if (outline) {
             const auto shape = bounds.toFloat().reduced(.6f);
-            auto fill = inScreen ? screen : getToggleState() ? selectedKey : paper;
+            auto fill = inScreen || activeMachine ? screen : getToggleState() ? selectedKey : paper;
             if (isEnabled() && (hover || down)) fill = fill.interpolatedWith(rule, down ? .23f : .11f);
             g.setColour(fill);
             g.fillRoundedRectangle(shape, 3.0f);
@@ -109,9 +149,42 @@ private:
         }
         g.setColour(textColor);
         g.setFont(type);
-        g.drawFittedText(getButtonText(), bounds.reduced(outline ? 4 : 1, 0),
-                         outline || face == Face::Readout ? Justification::centred : Justification::centredLeft,
-                         1, .6f);
+        const auto textBounds = bounds.reduced(outline ? 4 : 1, 2);
+        const auto text = getButtonText();
+        const auto alignment = outline || face == Face::Readout ? Justification::centred : Justification::centredLeft;
+        const juce::Graphics::ScopedSaveState save(g);
+        g.reduceClipRegion(textBounds);
+        if (face == Face::TwoLineKey)
+            drawKeyText(g, text, textBounds);
+        else
+            g.drawFittedText(text, textBounds, alignment, 1, .6f);
+    }
+
+    void drawKeyText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int> bounds) const {
+        const auto width = [&](const juce::String& line) { return juce::GlyphArrangement::getStringWidth(type, line); };
+        auto breakAt = text.indexOfChar('\n');
+        if (breakAt < 0 && width(text) > bounds.getWidth()) {
+            float best = width(text);
+            for (int space = text.indexOfChar(' '); space >= 0; space = text.indexOfChar(space + 1, ' ')) {
+                const auto widest = std::max(width(text.substring(0, space)), width(text.substring(space + 1)));
+                if (widest < best) {
+                    breakAt = space;
+                    best = widest;
+                }
+            }
+        }
+        const auto first = breakAt < 0 ? text : text.substring(0, breakAt);
+        const auto second = breakAt < 0 ? juce::String{} : text.substring(breakAt + 1);
+        const auto widest = std::max(width(first), width(second));
+        const auto availableWidth = static_cast<float>(bounds.getWidth() - 1);
+        if (widest > availableWidth) g.setFont(type.withHeight(type.getHeight() * availableWidth / widest));
+        if (second.isEmpty()) {
+            g.drawText(first, bounds, Justification::centred, false);
+        } else {
+            auto top = bounds.removeFromTop(bounds.getHeight() / 2);
+            g.drawText(first, top, Justification::centred, false);
+            g.drawText(second, bounds, Justification::centred, false);
+        }
     }
 
     Face face = Face::Key;
@@ -279,7 +352,7 @@ public:
         setName("480 LARC");
         label(heading, "lex480-heading", "480", {32, 14, 80, 33}, font(29, true));
         label(scaleText, "lex480-scale", "75%", {155, 20, 51, 22}, controlFont, Justification::centred);
-        label(mixText, "lex480-mix-label", "MIX", {340, 20, 42, 22}, controlFont, Justification::centred);
+        label(mixText, "lex480-mix-label", "DRY / WET", {348, 20, 91, 22}, controlFont, Justification::centred);
         label(detail, "lex480-detail", "", {44, 96, 667, 28}, font(22, true, true), Justification::centredLeft, paper);
         label(pageText, "lex480-page", "", {521, 70, 162, 28}, font(22, true, true), Justification::centred, paper);
         label(keypadText, "lex480-keypad-label", "PROGRAM", {320, 169, 118, 29}, keyFont, Justification::centred);
@@ -290,14 +363,26 @@ public:
         bigger.setTitle("Zoom In");
         button(romInput, "lex480-rom", "LOAD ROM", {251, 17, 81, 26}, Face::Key, font(14, true), [this] { chooseRom(); });
         romInput.setTitle("Import Lexicon 480L V4.10 ROM");
-        button(drier, "lex480-drier", juce::String::fromUTF8("‹ DRY"), {389, 17, 67, 26}, Face::Key, controlFont, [this] { stepMix(-1); });
-        button(wet, "lex480-wet-percent", "", {463, 17, 104, 26}, Face::ScreenKey, controlFont, {});
-        wet.setInterceptsMouseClicks(false, false);
-        button(wetter, "lex480-wetter", juce::String::fromUTF8("WET ›"), {574, 17, 70, 26}, Face::Key, controlFont, [this] { stepMix(1); });
-        button(kill, "lex480-kill", "KILL DRY", {658, 17, 90, 26}, Face::Key, controlFont, [this] {
+        button(drier, "lex480-drier", juce::String::fromUTF8("−"), {448, 17, 30, 26}, Face::Key, controlFont, [this] {
+            if (state.wetMix > 0) setWetMix(state.wetMix - 1);
+        });
+        drier.setTitle("Decrease Global Wet");
+        label(wet, "lex480-wet-percent", "", {485, 17, 96, 26}, controlFont, Justification::centred, paper);
+        wet.setTitle("Global Dry/Wet");
+        wet.setInterceptsMouseClicks(true, true);
+        wet.setColour(juce::Label::backgroundColourId, screen);
+        wet.setColour(juce::Label::backgroundWhenEditingColourId, screen);
+        wet.setColour(juce::Label::textWhenEditingColourId, paper);
+        wet.changed = [this](unsigned value) { setWetMix(value); };
+        button(wetter, "lex480-wetter", "+", {588, 17, 30, 26}, Face::Key, controlFont, [this] {
+            if (state.wetMix < larc::fullWet) setWetMix(state.wetMix + 1);
+        });
+        wetter.setTitle("Increase Global Wet");
+        button(kill, "lex480-kill", "Algorithm Kill Dry", {631, 17, 117, 26}, Face::Key, font(13, true), [this] {
             unit.killDry(!state.killDry);
             refresh();
         });
+        kill.setTitle("Selected Algorithm Kill Dry");
 
         button(program, "lex480-program", "", {43, 60, 416, 32}, Face::ScreenLabel, screenFont, [this] { showPrograms(); });
         program.setTitle("Bank and Program");
@@ -305,15 +390,15 @@ public:
         bank.setTitle("Bank");
         button(cfg, "lex480-cfg", "Single", {34, 192, 154, 30}, Face::Key, controlFont, [this] { showConfigurations(); });
         cfg.setTitle("Configuration");
-        button(machine, "lex480-mach", "MACH A", {196, 192, 96, 30}, Face::Key, controlFont, [this] {
-            auto route = state.route;
-            if (!lex480::dual(route.mode)) return;
-            route.focus = 1 - route.focus;
-            changeRouting(route);
-        });
-        machine.setTitle("Edit Machine");
-        button(monitor, "lex480-monitor", "Main", {319, 200, 118, 26}, Face::Key, controlFont, [this] { showMonitoring(); });
-        monitor.setTitle("Stereo Output");
+        for (unsigned i = 0; i < machines.size(); ++i) {
+            const auto name = i == 0 ? "A" : "B";
+            button(machines[i], juce::String("lex480-mach-") + (i == 0 ? "a" : "b"), name,
+                   {196 + static_cast<int>(i) * 51, 192, 45, 30}, Face::Machine, keyFont,
+                   [this, i] { selectMachine(i); });
+            machines[i].setTitle(juce::String("Edit Machine ") + name);
+        }
+        button(monitor, "lex480-monitor", "Main", {315, 191, 126, 34}, Face::TwoLineKey, font(15, true),
+               [this] { showMonitoring(); });
         button(previous, "lex480-page-back", juce::String::fromUTF8("‹"), {471, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(-1); });
         previous.setTitle("Previous Page");
         button(next, "lex480-page-next", juce::String::fromUTF8("›"), {692, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(1); });
@@ -329,7 +414,7 @@ public:
             const auto x = 33 + i * 122;
             const auto suffix = juce::String(i);
             const auto select = [this, i] { selectControl(i); };
-            button(names[i], "lex480-name-" + suffix, "", {x, 254, 96, 34}, Face::Key, keyFont, select);
+            button(names[i], "lex480-name-" + suffix, "", {x - 10, 249, 116, 41}, Face::TwoLineKey, font(16, true), select);
             button(values[i], "lex480-value-" + suffix, "", {x, 457, 96, 33}, Face::Readout, font(20, true, true), select);
 
             auto& slider = sliders[i];
@@ -452,13 +537,27 @@ private:
     }
 
     static constexpr std::array configurations{"Single", "Stereo Split", "Mono Split", "Cascade"};
-    static constexpr std::array monitors{"Main", "Aux", "Main + Aux"};
+
+    static juce::String outputLabel(lex480::Configuration mode, lex480::Monitor output) {
+        if (output == lex480::Monitor::Mix) return "Main + Aux";
+        if (mode == lex480::Configuration::Cascade)
+            return juce::String::fromUTF8(output == lex480::Monitor::Aux ? "Aux · A" : "Main · A → B");
+        return juce::String::fromUTF8(output == lex480::Monitor::Aux ? "Aux · B" : "Main · A");
+    }
 
     void changeRouting(lex480::Routing route) {
+        if (pending != larc::invalid) flushEdit();
         cancelEdit();
         picker.setVisible(false);
         unit.setRouting(route);
         refresh();
+    }
+
+    void selectMachine(unsigned index) {
+        auto route = state.route;
+        if (!lex480::dual(route.mode) || state.machine == index) return;
+        route.focus = static_cast<std::uint8_t>(index);
+        changeRouting(route);
     }
 
     void showConfigurations() {
@@ -470,18 +569,23 @@ private:
                            [safe = juce::Component::SafePointer<Panel>(this)](int result) {
             if (!safe || !result) return;
             auto route = safe->state.route;
-            route.mode = static_cast<lex480::Configuration>(result);
-            if (!lex480::dual(route.mode)) route.focus = 0;
-            if (!lex480::split(route.mode) && route.monitor == lex480::Monitor::Mix) route.monitor = lex480::Monitor::Main;
+            const auto mode = static_cast<lex480::Configuration>(result);
+            if (route.mode == mode) return;
+            route.mode = mode;
+            route.focus = lex480::dual(mode) ? safe->state.machine : 0;
+            if (mode == lex480::Configuration::Cascade ||
+                (!lex480::split(mode) && route.monitor == lex480::Monitor::Mix))
+                route.monitor = lex480::Monitor::Main;
             safe->changeRouting(route);
         });
     }
 
     void showMonitoring() {
         juce::PopupMenu menu;
-        const auto count = lex480::split(state.route.mode) ? monitors.size() : monitors.size() - 1;
+        const unsigned count = lex480::split(state.route.mode) ? 3 : 2;
         for (unsigned i = 0; i < count; ++i)
-            menu.addItem(i + 1, monitors[i], true, static_cast<unsigned>(state.route.monitor) == i);
+            menu.addItem(i + 1, outputLabel(state.route.mode, static_cast<lex480::Monitor>(i)), true,
+                         static_cast<unsigned>(state.route.monitor) == i);
         menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&monitor).withParentComponent(&viewport),
                            [safe = juce::Component::SafePointer<Panel>(this)](int result) {
             if (!safe || !result) return;
@@ -535,49 +639,27 @@ private:
         return unit.write(id, larc::auValue(id, raw), this);
     }
 
-    int wetPercent() const {
-        const auto mix = mixID(*layout);
-        if (layout->algorithm != 3 && mix == larc::invalid) return 0;
-        if (state.killDry) return 100;
-        if (layout->algorithm == 3) {
-            const auto dry = std::max(dryGain(dryIDs[0], state.words[dryIDs[0]]),
-                                      dryGain(dryIDs[1], state.words[dryIDs[1]]));
-            return dry == 0.0 ? 100 : std::min(99, static_cast<int>(std::lround((1.0 - dry) * 100.0)));
-        }
-        return mixPercent(mix, state.words[mix]);
+    void updateMix() {
+        wet.showPercent(state.wetMix);
+        drier.setEnabled(state.wetMix > 0);
+        wetter.setEnabled(state.wetMix < larc::fullWet);
     }
 
-    void stepMix(int direction) {
-        if (!layout || state.killDry) return;
-        const auto mix = mixID(*layout);
-        if (layout->algorithm != 3 && mix == larc::invalid) return;
-        const auto before = wetPercent();
-        const auto after = std::clamp(before + direction, 0, 100);
-        if (before == after) return;
-        if (layout->algorithm == 3) {
-            const auto loudest = std::max(dryGain(dryIDs[0], state.words[dryIDs[0]]),
-                                          dryGain(dryIDs[1], state.words[dryIDs[1]]));
-            for (auto id : dryIDs) {
-                const auto currentDry = state.words[id];
-                const auto target = (1 - after / 100.0) * (loudest ? dryGain(id, currentDry) / loudest : 1);
-                const auto last = larc::controls[id].last;
-                unsigned word = 0;
-                for (unsigned candidate = 1; candidate <= last; ++candidate)
-                    if (std::abs(dryGain(id, candidate) - target) < std::abs(dryGain(id, word) - target)) word = candidate;
-                if (target > 0 && word != 0 && word == currentDry)
-                    word = std::clamp(static_cast<int>(word) - direction, 0, static_cast<int>(last));
-                sendWord(id, word);
-            }
-        } else {
-            const auto last = static_cast<int>(larc::controls[mix].last);
-            for (int word = state.words[mix] + direction; word >= 0 && word <= last; word += direction) {
-                const auto percent = mixPercent(mix, static_cast<unsigned>(word));
-                if ((percent - before) * direction <= 0) continue;
-                sendWord(mix, percent == 100 ? last : (percent == 0 ? 0 : word));
-                break;
-            }
-        }
-        refresh();
+    void setWetMix(unsigned percent) {
+        if (percent != state.wetMix && unit.write(larc::globalMix, static_cast<float>(percent), this))
+            state.wetMix = static_cast<std::uint8_t>(percent);
+        updateMix();
+    }
+
+    juce::String parameterName(unsigned id) const {
+        const auto& control = larc::controls[id];
+        const auto names = lex480::faderNames(layout->algorithm);
+        return juce::String::fromUTF8(control.index < names.size() && names[control.index]
+                                      ? names[control.index] : control.name);
+    }
+
+    juce::String actionName() const {
+        return layout->algorithm == 0x12 ? "Synchronize" : "Play Doppler";
     }
 
     void changePage(int delta) {
@@ -585,6 +667,7 @@ private:
         cancelEdit();
         const auto count = static_cast<int>(layout->pages.size());
         page = (page + count + delta) % count;
+        machinePages[state.machine] = page;
         configurePage();
         refresh();
     }
@@ -601,16 +684,19 @@ private:
             values[i].setVisible(available);
             sliders[i].setVisible(available);
             if (faders[i].actionTitle) {
-                names[i].setButtonText(faders[i].shortName);
-                names[i].setTitle(faders[i].actionTitle);
+                names[i].setButtonText(actionName());
+                names[i].setTitle(actionName());
+                names[i].setTooltip(actionName());
             }
             if (!available) continue;
             const auto& control = larc::controls[id];
-            names[i].setButtonText(faders[i].shortName);
-            names[i].setTitle(control.name);
+            const auto name = parameterName(id);
+            names[i].setButtonText(name);
+            names[i].setTitle(name);
+            names[i].setTooltip(name);
             names[i].setEnabled(true);
-            sliders[i].setTitle(control.name);
-            values[i].setTitle(control.name);
+            sliders[i].setTitle(name);
+            values[i].setTitle(name);
             const bool extra = control.factoryOnlyLabel && unit.extraPosition(id, control.last + 1);
             sliders[i].setRange(0, control.last + extra, 1);
         }
@@ -651,11 +737,29 @@ private:
     void present(const lex480::EditorState& snapshot) {
         const bool moved = !samePreset(snapshot);
         state = snapshot;
-        cfg.setButtonText(configurations[std::max(1u, static_cast<unsigned>(state.route.mode)) - 1]);
-        machine.setButtonText(lex480::dual(state.route.mode) && state.machine == 1 ? "MACH B" : "MACH A");
-        machine.setEnabled(lex480::dual(state.route.mode));
-        monitor.setButtonText(monitors[static_cast<unsigned>(state.route.monitor)]);
-        monitor.setEnabled(lex480::dual(state.route.mode) && !state.separateAux);
+        updateMix();
+        const auto mode = state.route.mode;
+        const auto selectedOutput = mode == lex480::Configuration::Cascade && state.route.monitor == lex480::Monitor::Mix
+            ? lex480::Monitor::Main : state.route.monitor;
+        cfg.setButtonText(mode == lex480::Configuration::Cascade ? juce::String::fromUTF8("Cascade A → B") :
+                          configurations[std::max(1u, static_cast<unsigned>(mode)) - 1]);
+        for (unsigned i = 0; i < machines.size(); ++i) {
+            machines[i].setToggleState(state.machine == i, dontSendNotification);
+            machines[i].setEnabled(lex480::dual(mode) || state.machine == i);
+        }
+        monitor.setEnabled(lex480::dual(mode) && !state.separateAux);
+        if (!lex480::dual(mode))
+            monitor.setButtonText(juce::String::fromUTF8(state.machine == 0 ? "Main · A" : "Main · B"));
+        else if (state.separateAux)
+            monitor.setButtonText(outputLabel(mode, lex480::Monitor::Main) + "\n" + outputLabel(mode, lex480::Monitor::Aux));
+        else
+            monitor.setButtonText(outputLabel(mode, selectedOutput));
+        monitor.setTitle(monitor.getButtonText());
+        if (viewedPrograms[state.machine] != state.preset) {
+            viewedPrograms[state.machine] = state.preset;
+            machinePages[state.machine] = 0;
+        }
+        page = machinePages[state.machine];
         if (!current || current->number != snapshot.preset) {
             for (const auto& group : browserBanks) {
                 const auto pick = std::find_if(group.programs.begin(), group.programs.end(),
@@ -668,7 +772,6 @@ private:
             if (!current) return;
             for (const auto& entry : browserLayouts)
                 if (entry.algorithm == current->algorithm) { layout = &entry; break; }
-            page = 0;
             program.setButtonText(juce::String::fromUTF8(current->title) + juce::String::fromUTF8("  ▾"));
             refreshKeys();
         }
@@ -693,14 +796,9 @@ private:
         if (!layout) return;
         const auto mix = mixID(*layout);
         const bool hasMix = layout->algorithm == 3 || mix != larc::invalid;
-        const auto percent = wetPercent();
         const bool killed = hasMix && state.killDry != 0;
-        const auto percentText = juce::String(percent) + "% WET";
-        wet.setButtonText(hasMix ? percentText : juce::String{});
         kill.setEnabled(hasMix);
         kill.setToggleState(killed, dontSendNotification);
-        drier.setEnabled(hasMix && !killed && percent > 0);
-        wetter.setEnabled(hasMix && !killed && percent < 100);
         larc::DisplayContext context{state.words[larc::dco], state.words[larc::master], state.words[45]};
 #ifdef LEX480_EXTENDED_REVERBS
         context.randomSize = state.words[larc::randomSizeID];
@@ -732,7 +830,7 @@ private:
             const auto id = faders[i].id;
             if (faders[i].actionTitle) {
                 names[i].setEnabled(state.romReady != 0);
-                if (i == focus) detail.setText(juce::String(faders[i].actionTitle).toUpperCase(), dontSendNotification);
+                if (i == focus) detail.setText(actionName().toUpperCase(), dontSendNotification);
             }
             if (id == larc::invalid) continue;
             const bool isDry = layout->algorithm == 3 && (id == dryIDs[0] || id == dryIDs[1]);
@@ -742,9 +840,10 @@ private:
             const auto word = overridden ? (isDry ? 0 : c.last) : (raw == c.factoryOnlyWord ? c.last + 1 : raw);
             sliders[i].setEnabled(!overridden);
             sliders[i].setValue(word, dontSendNotification);
-            const auto value = id == mix ? percentText : overridden ? juce::String("CHAN OFF") : textFor(id, context);
+            const auto value = id == mix ? juce::String(killed ? 100 : mixPercent(mix, raw)) + "% Wet" :
+                               overridden ? juce::String("CHAN OFF") : textFor(id, context);
             values[i].setButtonText(value);
-            if (i == focus) detail.setText(juce::String(c.name).toUpperCase() + "  " + value, dontSendNotification);
+            if (i == focus) detail.setText(parameterName(id) + "  " + value, dontSendNotification);
         }
         using lex480::rom::Status;
         const auto romStatus = static_cast<Status>(state.romStatus);
@@ -808,9 +907,12 @@ private:
     bool hosted = false;
     int page = 0, focus = 0, drag = -1, discardedDrag = -1;
     unsigned zoom = initialZoom, pending = larc::invalid;
+    std::array<int, 2> machinePages{}, viewedPrograms{-1, -1};
     FaderLook faderLook;
     juce::Label heading, scaleText, mixText, detail, pageText, keypadText;
-    PanelButton smaller, bigger, romInput, drier, wet, wetter, kill, program, bank, cfg, machine, monitor, previous, next;
+    MixReadout wet;
+    PanelButton smaller, bigger, romInput, drier, wetter, kill, program, bank, cfg, monitor, previous, next;
+    std::array<PanelButton, 2> machines;
     std::array<PanelButton, 10> keys;
     std::array<PanelButton, 6> names, values;
     std::array<juce::Slider, 6> sliders;

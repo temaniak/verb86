@@ -56,7 +56,7 @@ public:
                                                  .withOutput("Aux", juce::AudioChannelSet::stereo(), false)) {
         // VST3 ParamID equals the numeric AU ID. Bypass and the host's program-list
         // parameter are appended by JUCE after the native controls and LARC actions.
-        for (unsigned id = 0; id <= actionID; ++id) addParameter(new Parameter(*this, id));
+        for (unsigned id = 0; id <= larc::globalMix; ++id) addParameter(new Parameter(*this, id));
         setLatencySamples(1);
     }
     ~Processor() override { releaseResources(); cancelPendingUpdate(); }
@@ -145,9 +145,10 @@ public:
                 return;
             }
             for (unsigned i = 0; i < count; ++i) {
-                left[begin+i] = fw::monitorSample(unit.pcmOut[2*i], unit.pcmAux[2*i], route, hasAux);
-                right[begin+i] = fw::monitorSample(unit.pcmOut[2*i+1], unit.pcmAux[2*i+1], route, hasAux);
-                if (hasAux) { auxL[begin+i] = unit.pcmAux[2*i] / fw::pcmScale; auxR[begin+i] = unit.pcmAux[2*i+1] / fw::pcmScale; }
+                const auto mixed = fw::mixOutput(unit, route, hasAux, i, left[begin+i], right[begin+i]);
+                left[begin+i] = mixed.main[0];
+                right[begin+i] = mixed.main[1];
+                if (hasAux) { auxL[begin+i] = mixed.aux[0]; auxR[begin+i] = mixed.aux[1]; }
             }
         }
     }
@@ -159,13 +160,13 @@ public:
     void setStateInformation(const void* data, int bytes) override {
         if (!data || bytes < 4) return;
         fw::Session state;
-        if (static_cast<size_t>(bytes) == sizeof(state)) {
-            std::memcpy(&state, data, sizeof(state));
-        } else {
+        if (!fw::decodeSession(state, data, static_cast<std::size_t>(bytes))) {
+            state = {};
             juce::MemoryInputStream stream(data, static_cast<size_t>(bytes), false);
             const auto version = stream.readInt();
             if (bytes == 4 && (version == 0 || version == 1)) {
                 unit.routing.store(lex480::Routing{});
+                unit.wetMix.store(larc::fullWet);
                 setCurrentProgram(version);
                 triggerAsyncUpdate();
                 return;
@@ -204,10 +205,13 @@ private:
             auto* p = getParameters()[static_cast<int>(id)];
             p->sendValueChangedMessageToListeners(p->getValue());
         }
+        auto* wet = getParameters()[static_cast<int>(larc::globalMix)];
+        wet->sendValueChangedMessageToListeners(wet->getValue());
         updateHostDisplay(ChangeDetails().withProgramChanged(true).withParameterInfoChanged(true));
     }
     unsigned last(unsigned id) const {
         if (id == larc::program) return static_cast<unsigned>(factory::presets.size() - 1);
+        if (id == larc::globalMix) return larc::fullWet;
         if (id >= killID) return 1;
         const auto& c = larc::controls[id];
         return c.last + (c.factoryOnlyLabel != nullptr);
@@ -228,6 +232,7 @@ private:
     void setNormalized(unsigned id, float value) {
         if (!std::isfinite(value)) return;
         const auto w = raw(id, value);
+        if (id == larc::globalMix) { unit.wetMix.store(w, std::memory_order_relaxed); return; }
         if (id == larc::program) { setCurrentProgram(w); return; }
         if (id == killID) { unit.setKillDry(w != 0); return; }
         if (id == actionID) { if (w) queueAction(); return; }
@@ -255,6 +260,7 @@ private:
         snapshot.romStatus = static_cast<unsigned>(unit.bank.romStatus());
         snapshot.romReady = unit.bank.romReady();
         snapshot.killDry = unit.dryKilled(machine, snapshot.route.mode);
+        snapshot.wetMix = static_cast<std::uint8_t>(unit.wetMix.load());
         if (Playback::isPitch(machine, snapshot.token)) snapshot.pitchSteps = unit.pitchSteps(machine, snapshot.token);
         for (auto id : larc::parameters)
             if (factory::Bank::hasFader(larc::controls[id], machine, snapshot.token))
@@ -278,6 +284,12 @@ private:
         parameter->endChangeGesture();
     }
     bool write(unsigned id, float value, void*) override {
+        if (id == larc::globalMix) {
+            const auto percent = larc::wetMixWord(value);
+            if (percent == larc::invalid) return false;
+            publish(id, normalized(id, percent));
+            return true;
+        }
         if (!unit.hasFader(id)) return false;
         const auto word = fw::parameterWord(unit, id, value);
         if (word == larc::invalid) return false;
@@ -300,10 +312,12 @@ private:
 
 Parameter::Parameter(Processor& p, unsigned index)
     : AudioProcessorParameterWithID(juce::ParameterID{juce::String(index), 1},
-          index == killID ? "Kill Dry" : index == actionID ? "LARC Action" : larc::controls[index].name),
+          index == killID ? "Kill Dry" : index == actionID ? "LARC Action" :
+          index == larc::globalMix ? larc::globalMixName : larc::controls[index].name),
       processor(p), id(index) {}
 float Parameter::getValue() const {
     if (id == actionID) return 0;
+    if (id == larc::globalMix) return processor.normalized(id, processor.unit.wetMix.load());
     if (id == killID) {
         const auto& unit = processor.unit;
         const auto route = unit.routing.load();
@@ -313,6 +327,7 @@ float Parameter::getValue() const {
 }
 void Parameter::setValue(float v) { processor.setNormalized(id, v); }
 float Parameter::getDefaultValue() const {
+    if (id == larc::globalMix) return 1.0f;
     if (id >= killID || id == larc::program) return 0;
     return processor.normalized(id, processor.unit.factoryWord(id, processor.unit.tokenFor(id)));
 }
@@ -321,6 +336,7 @@ juce::String Parameter::getText(float v, int length) const {
     const auto word = processor.raw(id, v);
     juce::String text;
     if (id == larc::program) text = processor.getProgramName(word);
+    else if (id == larc::globalMix) text = juce::String(word) + "%";
     else if (id >= killID) text = word ? "On" : "Off";
     else {
         char buffer[32];
@@ -333,6 +349,9 @@ float Parameter::getValueForText(const juce::String& text) const {
         for (unsigned i = 0; i < factory::presets.size(); ++i)
             if (factory::available(factory::presets[i]) && text.equalsIgnoreCase(factory::presets[i].identity.title))
                 return processor.normalized(id, i);
+    } else if (id == larc::globalMix) {
+        const auto percent = larc::wetMixFromText(text.toRawUTF8());
+        if (percent != larc::invalid) return processor.normalized(id, percent);
     } else if (id >= killID) {
         if (text.equalsIgnoreCase("On")) return 1;
         if (text.equalsIgnoreCase("Off")) return 0;

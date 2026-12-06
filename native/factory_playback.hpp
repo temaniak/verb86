@@ -35,6 +35,31 @@ struct ScheduledEdit {
     std::uint64_t token;
 };
 
+struct WetOutputMix {
+    // At 48 kHz, ramp between positions over 5 ms to avoid a step in the output.
+    static constexpr unsigned rampSamples = 240;
+    unsigned target = larc::fullWet;
+    unsigned remaining = 0;
+    float gain = 1.0f;
+    float step = 0.0f;
+    bool started = false;
+
+    float next(unsigned percent) noexcept {
+        if (!started) {
+            started = true;
+            target = percent;
+            gain = static_cast<float>(percent) / larc::fullWet;
+        } else if (target != percent) {
+            target = percent;
+            remaining = rampSamples;
+            step = (static_cast<float>(percent) / larc::fullWet - gain) / rampSamples;
+        }
+        if (remaining && --remaining == 0) gain = static_cast<float>(target) / larc::fullWet;
+        else if (remaining) gain += step;
+        return gain;
+    }
+};
+
 template<typename Host>
 struct Playback {
     Host host;
@@ -52,6 +77,9 @@ struct Playback {
 #ifdef LEX480_FACTORY_REVERBS
     factory::Bank bank;
     std::atomic<bool> killDry{false};
+    std::atomic<unsigned> wetMix{larc::fullWet};
+    std::array<std::uint8_t, maxFrames> wetByFrame{};
+    WetOutputMix outputMix;
     std::array<std::atomic<bool>, 2> machineDry{};
 #ifdef LEX480_PITCH_FADERS
     std::array<std::atomic<std::uint64_t>, 2> pitchDisplay{};
@@ -60,7 +88,7 @@ struct Playback {
     std::array<std::atomic<std::uint64_t>, 2> larcActionRequest{};
 #endif
 #endif
-#ifdef LEX480_EXTERNAL_ROM
+#if defined(LEX480_EXTERNAL_ROM) || defined(LEX480_FACTORY_REVERBS)
     std::array<std::array<float, 2>, 2> dryHistory{};
 
     std::array<float, 2> delayedDry(float left, float right, Configuration mode) noexcept {
@@ -145,8 +173,11 @@ struct Playback {
             if (b.engine && !b.first) lex480_controller_clear_audio(b.engine);
         scheduledCount = 0;
         cascadeAuxDelay = {};
-#ifdef LEX480_EXTERNAL_ROM
+#if defined(LEX480_EXTERNAL_ROM) || defined(LEX480_FACTORY_REVERBS)
         dryHistory = {};
+#endif
+#ifdef LEX480_FACTORY_REVERBS
+        outputMix = {};
 #endif
     }
 
@@ -212,10 +243,13 @@ struct Playback {
     }
     bool hasFader(unsigned id) const noexcept { return id < parameters.size() && hasFader(machineFor(id), id); }
 
-    unsigned listFaders(std::array<std::uint32_t, parameters.size()>& visible) const {
-        const auto end = std::copy_if(parameters.begin(), parameters.end(), visible.begin(),
-                                      [&](unsigned id) { return hasFader(id); });
-        return static_cast<unsigned>(end-visible.begin()) * sizeof(std::uint32_t);
+    unsigned listParameters(std::array<std::uint32_t, parameters.size() + 1>& visible) const {
+        auto end = std::copy_if(parameters.begin(), parameters.end(), visible.begin(),
+                                [&](unsigned id) { return hasFader(id); });
+#ifdef LEX480_FACTORY_REVERBS
+        *end++ = larc::globalMix;
+#endif
+        return static_cast<unsigned>(end - visible.begin()) * sizeof(std::uint32_t);
     }
 
     void setWord(unsigned machine, unsigned id, unsigned value, std::uint64_t token) noexcept {
@@ -488,12 +522,20 @@ bool renderAudio(Unit& unit, unsigned frames, Configuration mode) {
         unit.renderedMode = mode;
     }
     unsigned selected = static_cast<unsigned>(unit.legacySelection.load());
+#ifdef LEX480_FACTORY_REVERBS
+    auto wetMix = unit.wetMix.load(std::memory_order_relaxed);
+#endif
     unsigned next = 0, offset = 0;
     while (offset < frames) {
         while (next < unit.scheduledCount && unit.scheduled[next].offset == offset) {
             const auto& edit = unit.scheduled[next++];
             const auto machine = edit.machine;
 #ifdef LEX480_FACTORY_REVERBS
+            if (edit.parameter == larc::globalMix) {
+                wetMix = edit.value;
+                unit.wetMix.store(wetMix, std::memory_order_relaxed);
+                continue;
+            }
             if (edit.parameter == program) {
                 const auto before = unit.bank.desired(machine);
                 unit.selectProgram(edit.value, machine, mode, false, false, [&unit] { unit.host.notify(); });
@@ -514,15 +556,17 @@ bool renderAudio(Unit& unit, unsigned frames, Configuration mode) {
             unit.setWord(machine, edit.parameter, edit.value, edit.token);
             if (edit.token == unit.boards[machine].token) settings[machine][edit.parameter] = edit.value;
         }
-        if (!dual(mode)) {
-            const auto machine = mode == Configuration::Legacy ? selected : 0;
-            if (unit.active != machine && unit.boards[machine].token == unit.tokenForMachine(machine)) {
-                if (mode == Configuration::Legacy && !unit.boards[unit.active].first)
-                    lex480_controller_clear_audio(unit.boards[unit.active].engine);
-                unit.active = machine;
-            }
+        if (mode == Configuration::Single) {
+            unit.active = 0;
+        } else if (mode == Configuration::Legacy && unit.active != selected &&
+                   unit.boards[selected].token == unit.tokenForMachine(selected)) {
+            if (!unit.boards[unit.active].first) lex480_controller_clear_audio(unit.boards[unit.active].engine);
+            unit.active = selected;
         }
         const unsigned end = next < unit.scheduledCount ? std::min(frames, unit.scheduled[next].offset) : frames;
+#ifdef LEX480_FACTORY_REVERBS
+        std::fill(unit.wetByFrame.begin() + offset, unit.wetByFrame.begin() + end, static_cast<std::uint8_t>(wetMix));
+#endif
         if (!renderMachines(unit, mode, settings, offset, end - offset)) {
             unit.scheduledCount = 0;
             return false;
@@ -540,10 +584,35 @@ bool renderAudio(Unit& unit, unsigned frames, Configuration mode) {
 }
 
 inline float monitorSample(std::int32_t main, std::int32_t aux, Routing route, bool hasAuxBus) noexcept {
-    if (hasAuxBus) return main / pcmScale;
+    if (hasAuxBus || !dual(route.mode)) return main / pcmScale;
     if (route.monitor == Monitor::Aux) return aux / pcmScale;
     if (route.monitor == Monitor::Mix && split(route.mode)) return (main + aux) / (2 * pcmScale);
     return main / pcmScale;
 }
+
+#ifdef LEX480_FACTORY_REVERBS
+struct OutputFrame {
+    std::array<float, 2> main, aux;
+};
+
+template<typename Unit>
+OutputFrame mixOutput(Unit& unit, Routing route, bool hasAuxBus, unsigned index,
+                      float left, float right) noexcept {
+    const auto dry = unit.delayedDry(left, right, route.mode);
+    const auto wet = unit.outputMix.next(unit.wetByFrame[index]);
+    if (wet == 0.0f) return {dry, dry};
+    const auto blend = [wet](float direct, float effect) {
+        return wet == 1.0f ? effect : direct * (1.0f - wet) + effect * wet;
+    };
+    OutputFrame result;
+    for (unsigned c = 0; c < 2; ++c) {
+        const auto i = 2 * index + c;
+        const auto main = unit.pcmOut[i], aux = unit.pcmAux[i];
+        result.main[c] = blend(dry[c], monitorSample(main, aux, route, hasAuxBus));
+        result.aux[c] = hasAuxBus ? blend(dry[c], aux / pcmScale) : 0.0f;
+    }
+    return result;
+}
+#endif
 
 } // namespace lex480::playback
