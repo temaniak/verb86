@@ -682,7 +682,7 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
         else if (usesFrequencyDynamicsControl())
             loadFrequencyDynamics(*imported);
         else if ((program == 83 && stock[1] == 0x82) ||
-                 (program >= 84 && program <= 86 && stock[1] == 0x0f))
+                 ((program == 82 || (program >= 84 && program <= 86)) && stock[1] == 0x0f))
             loadMastering(*imported, program);
         else
             throw std::runtime_error("Unsupported native V4.10 algorithm");
