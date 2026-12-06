@@ -73,10 +73,17 @@ class Bank {
 #else
         const auto number = presets[index].au.presetNumber;
 #endif
-        auto* engine = imported && lex480::rom::isTwinDelaysProgram(number)
-            ? lex480_controller_create_twin_delays(paths[index].c_str(), control, fallback, imported,
-                                                   number, Lex480TwinDelaysMode::Native, error, sizeof(error))
-            : lex480_controller_create_with_rom(paths[index].c_str(), control, fallback, imported, error, sizeof(error));
+        const auto* path = paths[index].c_str();
+        Lex480Controller* engine;
+        if (imported && number == lex480::rom::largeHallProgram) {
+            engine = lex480_controller_create_large_hall(path, control, fallback, imported,
+                                                         Lex480LargeHallMode::Native, error, sizeof(error));
+        } else if (imported && lex480::rom::isTwinDelaysProgram(number)) {
+            engine = lex480_controller_create_twin_delays(path, control, fallback, imported,
+                                                          number, Lex480TwinDelaysMode::Native, error, sizeof(error));
+        } else {
+            engine = lex480_controller_create_with_rom(path, control, fallback, imported, error, sizeof(error));
+        }
         if (engine) lex480_controller_set_event_trace(engine, false);
         if (engine && !lex480_controller_prepare_audio(engine)) {
             lex480_controller_destroy(engine);

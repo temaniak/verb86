@@ -52,6 +52,7 @@ struct Lex480CpuState {
 
 enum class Lex480TwinDelaysMode : std::uint8_t { RomLarc, Native };
 using Lex480DoubleDelayMode = Lex480TwinDelaysMode;
+enum class Lex480LargeHallMode : std::uint8_t { RomLarc, Native };
 
 extern "C" {
 Lex480Controller* lex480_controller_create(const char* prepared, const std::uint16_t* rows,
@@ -66,6 +67,9 @@ Lex480Controller* lex480_controller_create_twin_delays(const char* prepared, con
 Lex480Controller* lex480_controller_create_double_delay(const char* prepared, const std::uint16_t* rows,
                                                         const std::uint16_t* candidates, const lex480::rom::Images*,
                                                         Lex480DoubleDelayMode, char* error, std::size_t capacity);
+Lex480Controller* lex480_controller_create_large_hall(const char* prepared, const std::uint16_t* rows,
+                                                      const std::uint16_t* candidates, const lex480::rom::Images*,
+                                                      Lex480LargeHallMode, char* error, std::size_t capacity);
 void lex480_controller_destroy(Lex480Controller*);
 bool lex480_controller_prepare_audio(Lex480Controller*) noexcept;
 // Configure diagnostic capture before rendering. Bus events are still applied.

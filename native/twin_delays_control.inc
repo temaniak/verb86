@@ -14,22 +14,14 @@ constexpr std::array<int, delayWords> delayWordLimits{
     112, 112, 63, 63, 150 // Pan, roll-off and Master
 };
 
-std::uint32_t readDelayRom(std::span<const std::uint8_t> image, unsigned address, unsigned size) {
-    if (address < rom::base || address - rom::base > image.size() - size)
-        throw std::runtime_error("Twin Delays table exceeds the V4.10 ROM");
-    std::uint32_t value = 0;
-    for (auto byte : image.subspan(address - rom::base, size)) value = (value << 8) | byte;
-    return value;
-}
-
 std::span<const std::uint8_t> twinDelaysRecord(const rom::Images& images, unsigned program) {
     constexpr unsigned firstBank6Slot = 0x21096;
     constexpr unsigned recordSize = 16 + 2 * delayWords;
     const auto hostRom = std::span(images.host);
     if (!rom::isTwinDelaysProgram(program)) throw std::runtime_error("Invalid Twin Delays factory number");
     const auto slot = program - rom::firstTwinDelaysProgram;
-    const auto pointer = readDelayRom(hostRom, firstBank6Slot + 2 * slot, 2);
-    const auto address = readDelayRom(hostRom, rom::base + 4 * pointer, 4);
+    const auto pointer = readRomBigEndian(hostRom, firstBank6Slot + 2 * slot, 2);
+    const auto address = readRomBigEndian(hostRom, rom::base + 4 * pointer, 4);
     if (address < rom::base || address - rom::base > hostRom.size() - recordSize)
         throw std::runtime_error("Twin Delays record exceeds the V4.10 ROM");
     const auto preset = hostRom.subspan(address - rom::base, recordSize);
@@ -116,7 +108,7 @@ void Controller::loadTwinDelays(const rom::Images& images) {
     for (unsigned processor = 0; processor < delayPanCurves.size(); ++processor)
         for (unsigned i = 0; i < delayPanCurves[processor].size(); ++i)
             delayPanCurves[processor][i] = static_cast<std::uint16_t>(
-                readDelayRom(hostRom, panCurves[processor] + 2 * i, 2));
+                readRomBigEndian(hostRom, panCurves[processor] + 2 * i, 2));
     for (unsigned processor : {1u, 0u}) {
         auto& slave = slaves[processor];
         slave.cpu.resetZ80(images.z80);
@@ -191,7 +183,7 @@ bool Controller::editTwinDelays() {
     const auto index = current.parameter;
     const auto value = delayPosition(current.value, index);
     const auto address = [this](unsigned processor, std::uint8_t slot, unsigned target) {
-        delayCommands[delayCommandCount++] = {processor, 0x07, 1, 4,
+        nativeCommands[nativeCommandCount++] = {processor, 0x07, 1, 4,
             {slot, static_cast<std::uint8_t>(target >> 8), static_cast<std::uint8_t>(target), delayFade}};
     };
     const auto coefficient = [this](unsigned processor, std::uint8_t opcode, std::uint8_t slot,
@@ -199,7 +191,7 @@ bool Controller::editTwinDelays() {
         // Live coefficient commands start at mailbox byte 2. Roll-off updates
         // the adjacent filter tap in the same command.
         const std::uint8_t size = opcode == 0x1b ? 8 : 6;
-        delayCommands[delayCommandCount++] = {processor, opcode, 2, size,
+        nativeCommands[nativeCommandCount++] = {processor, opcode, 2, size,
             {slot, format, 0, 0, static_cast<std::uint8_t>(gain >> 8), static_cast<std::uint8_t>(gain),
              static_cast<std::uint8_t>(0x10 + 2 * processor), delayFade}};
     };
@@ -236,19 +228,6 @@ bool Controller::editTwinDelays() {
     }
 
     emit(cursor, -1, ParameterStart, 0, index, current.value, 2);
-    advanceTwinDelaysEdit();
+    advanceNativeEdit();
     return true;
-}
-
-void Controller::advanceTwinDelaysEdit() {
-    if (nextDelayCommand == delayCommandCount) {
-        nextDelayCommand = delayCommandCount = 0;
-        editing = false;
-        emit(cursor, -1, ParameterDone, 0, current.parameter, current.value, 2);
-        return;
-    }
-
-    const auto& message = delayCommands[nextDelayCommand++];
-    sendZ80(message.processor, message.opcode, std::span(message.data).first(message.size), message.firstByte);
-    waitingSlave = message.processor;
 }

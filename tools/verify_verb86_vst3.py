@@ -17,8 +17,10 @@ from verb86_fixture import BLOCK, PLAY, stimulus
 def compare(host, vst, au_report, au_host, rom, out, slots, arch, jobs):
     baseline = json.loads(au_report.read_text())
     reference = Path(baseline["reference"])
+    candidate_au = Path(baseline["candidate"])
     if (baseline["passed"] != baseline["catalog_count"] or baseline["block"] != BLOCK
-            or baseline["reference_sha256"] != digest(reference.read_bytes())):
+            or baseline["reference_sha256"] != digest(reference.read_bytes())
+            or baseline["candidate_sha256"] != digest(candidate_au.read_bytes())):
         raise ValueError("A completed matching AU reference audit is required")
     signal = stimulus()
     if digest(signal.tobytes()) != baseline["stimulus_sha256"]:
@@ -74,7 +76,10 @@ def compare(host, vst, au_report, au_host, rom, out, slots, arch, jobs):
                     plan = folder / "edit.txt"
                     plan.write_text(f"0 program {p['program']}\n0 init 0\n0 rom-read 2 1\n8192 set {identifier} {au_value}\n")
                     au_pcm = folder / "au.pcm"
-                    subprocess.run([au_host, "--factory-plan", reference, fixture, plan, au_pcm,
+                    # Large Hall runs the single-fader LARC transaction. Its ROM
+                    # comparison is in verify_native_large_hall; compare formats here.
+                    live_au = candidate_au if p["slot"] == "1.1" else reference
+                    subprocess.run([*launch, au_host, "--factory-plan", live_au, fixture, plan, au_pcm,
                                     folder / "times.csv", str(BLOCK)], env=env, check=True, capture_output=True)
                     subprocess.run([*launch, host, vst, "--render", str(p["program"]), fixture, output, str(BLOCK),
                                     "-1", str(identifier), str(vst_value)], env=env, check=True, capture_output=True)
@@ -82,6 +87,7 @@ def compare(host, vst, au_report, au_host, rom, out, slots, arch, jobs):
                     changed = int(np.count_nonzero(np.frombuffer(edited,"<i4") != np.frombuffer(pcm,"<i4")))
                     values["live_edit"] = dict(id=identifier, frame=8192, au_value=au_value, normalized=vst_value,
                                                changed_samples=changed, sha256=digest(edited),
+                                               reference_au=str(live_au),
                                                matches_au=edited == au_pcm.read_bytes() and changed > 0)
                 if not match:
                     print(f"{p['slot']} mismatch", flush=True)

@@ -90,7 +90,7 @@ class DoubleDelay:
             for page in (0, 1):
                 yield b"".join(ct.string_at(state.ram + addr + 0x400 * page, 80) for addr in lanes)
 
-    def render(self, board, signal, changes, block):
+    def render(self, board, signal, changes, block, extra_events=()):
         samples = (signal & 0x3ffff).astype(np.uint32)
         pcm = np.zeros_like(signal)
         ordered_events = []
@@ -112,7 +112,7 @@ class DoubleDelay:
             count = ct.c_uint()
             events = self.lib.lex480_controller_events(board, ct.byref(count))
             for e in events[:count.value]:
-                if e.kind in (0, 1, 3, 4, 5, 6, 7, 11):
+                if e.kind in (0, 1, 3, 4, 5, 6, 7, 11) or e.kind in extra_events:
                     ordered_events.append((e.tick, e.slave, e.kind, e.pc, e.address, e.value, e.size))
                 elif e.kind == 28 or (e.kind == 8 and e.address == 0):
                     # The stock ROM publishes the peak word to six unused
