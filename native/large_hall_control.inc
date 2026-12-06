@@ -286,7 +286,7 @@ void Controller::loadLargeHall(const rom::Images& images) {
     appendHallSetup();
     loadHallFirmware(images);
     activeHallSize = hallPosition(hallSize);
-    hallPeakSubscribers = 3;
+    peakSubscribers = 3;
 }
 
 void Controller::loadHallFirmware(const rom::Images& images) {
@@ -344,7 +344,7 @@ void Controller::appendHallRestart() {
     const auto size = hallPosition(hallSize);
     if (size == activeHallSize) return;
     activeHallSize = size;
-    hallPeakSubscribers = 0;
+    peakSubscribers = 0;
     appendStandby(0);
     appendHallReset();
     appendHallSetup();
@@ -360,7 +360,7 @@ void Controller::appendHallReset() {
     reset.action = Z80Command::Action::ResetHall;
 }
 
-void Controller::serviceHallPeak() {
+void Controller::serviceSlavePeaks() {
     constexpr unsigned target = 0x1ef0;
     const std::array<std::uint8_t, 4> bytes{
         static_cast<std::uint8_t>(peak[0]), static_cast<std::uint8_t>(peak[1]), 0, 0};
@@ -369,7 +369,7 @@ void Controller::serviceHallPeak() {
         // The first DMA store sets the ROM handler's zero flag. A silent
         // word reaches slot 0 only, even when that slot is unsubscribed.
         if (processor == 1 && packed == 0) break;
-        if (!(hallPeakSubscribers & (1u << processor))) continue;
+        if (!(peakSubscribers & (1u << processor))) continue;
         auto& slave = slaves[processor];
         slave.cpu.putBytes(target, bytes);
         emit(slave.tick, processor, PeakDma, 0x673a4, target, packed, 4);

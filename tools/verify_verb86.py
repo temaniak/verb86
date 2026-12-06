@@ -33,9 +33,9 @@ def compile_host(reference, out):
     return host
 
 
-def prime_reference_view(work, ref_bin, stock, prepared, catalog):
-    """Run the audited ROM engine with corrected Prime Time factory SRAM."""
-    contents = work / "prime-reference" / "Contents"
+def rom_reference_view(work, ref_bin, stock, overrides):
+    """Run the audited ROM engine with original boot states captured with mapped SRAM DMA."""
+    contents = work / "rom-reference" / "Contents"
     executable = contents / "MacOS" / ref_bin.name
     executable.parent.mkdir(parents=True)
     shutil.copy2(ref_bin, executable)
@@ -45,16 +45,15 @@ def prime_reference_view(work, ref_bin, stock, prepared, catalog):
     for path in stock.iterdir():
         if path.name != "prepared":
             (resources / path.name).symlink_to(path.resolve())
-    slots = {program["slot"] for program in catalog if program["algorithm"] == 0x25}
     for path in (stock / "prepared").iterdir():
-        target = prepared / path.name if path.name in slots else path
+        target = overrides.get(path.name, path)
         if not target.exists():
-            raise ValueError(f"Missing corrected Prime Time ROM state for {path.name}")
+            raise ValueError(f"Missing corrected ROM state for {path.name}")
         (destinations / path.name).symlink_to(target.resolve())
     return executable
 
 
-def compare(reference, candidate, rom, out, jobs, prime_prepared=None):
+def compare(reference, candidate, rom, out, jobs, prime_prepared=None, frequency_prepared=None):
     ref_contents, _, ref_bin = verified_reference(reference)
     out.mkdir(parents=True, exist_ok=True)
     info = plistlib.loads((candidate / "Contents/Info.plist").read_bytes())
@@ -122,7 +121,10 @@ def compare(reference, candidate, rom, out, jobs, prime_prepared=None):
         env = dict(os.environ, LEX480_ROM_SELECTION_FILE=str(selection))
         fixture = work / "input.bin"
         fixture.write_bytes(struct.pack("<II", len(signal), 0) + signal.tobytes())
-        prime_bin = prime_reference_view(work, ref_bin, stock, prime_prepared, catalog) if prime_prepared else ref_bin
+        corrected = {p["slot"]: directory / p["slot"] for p in catalog
+                     for directory, families in ((prime_prepared, {0x25}), (frequency_prepared, {0x6a, 0x6b}))
+                     if directory and p["algorithm"] in families}
+        corrected_bin = rom_reference_view(work, ref_bin, stock, corrected) if corrected else ref_bin
         def render(pair):
             i, p = pair
             with tempfile.TemporaryDirectory(dir=work) as folder:
@@ -134,7 +136,7 @@ def compare(reference, candidate, rom, out, jobs, prime_prepared=None):
                 plan.write_text("\n".join(commands) + "\n")
                 outputs = []
                 routes = []
-                program_reference = prime_bin if p["algorithm"] == 0x25 else ref_bin
+                program_reference = corrected_bin if p["slot"] in corrected else ref_bin
                 for image in (program_reference, binary):
                     pcm = run / "out.pcm"
                     process = subprocess.run([host, "--factory-plan", image, fixture, plan, pcm, run / "time.csv",
@@ -168,6 +170,8 @@ def compare(reference, candidate, rom, out, jobs, prime_prepared=None):
                   catalog_count=len(active), passed=sum(p["passed"] for p in programs), programs=programs)
     if prime_prepared:
         report["prime_rom_prepared"] = str(prime_prepared)
+    if frequency_prepared:
+        report["frequency_rom_prepared"] = str(frequency_prepared)
     report_path = out / "full-au-comparison.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     print(f"{report['passed']}/{len(active)} passed. {report_path}", flush=True)
@@ -180,7 +184,10 @@ if __name__ == "__main__":
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=3, choices=range(1, 9))
     parser.add_argument("--prime-prepared", type=Path, help="Original ROM Prime Time states prepared with mapped DMA")
+    parser.add_argument("--frequency-prepared", type=Path,
+                        help="Original ROM Frequency Dynamics and Distression states prepared with mapped DMA")
     args = parser.parse_args()
     prime_prepared = args.prime_prepared.resolve() if args.prime_prepared else None
+    frequency_prepared = args.frequency_prepared.resolve() if args.frequency_prepared else None
     raise SystemExit(0 if compare(*(p.resolve() for p in (args.reference, args.candidate, args.rom, args.out)),
-                                  args.jobs, prime_prepared) else 1)
+                                  args.jobs, prime_prepared, frequency_prepared) else 1)

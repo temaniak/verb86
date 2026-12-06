@@ -76,8 +76,11 @@ class Bank {
         const auto* path = paths[index].c_str();
         Lex480Controller* engine;
         const auto family = presets[index].family;
-        const bool nativeController = family == 0x02 || family == 0x05 || family == 0x06 || family == 0x25 ||
-            family == 0x67 || family == 0x68 || lex480::rom::isTwinDelaysProgram(number);
+        const bool nativeController = family == 0x02 || family == 0x04 || family == 0x05 || family == 0x06 ||
+            family == 0x0b || family == 0x12 || family == 0x13 || family == 0x25 || family == 0x67 ||
+            family == 0x68 || family == 0x69 || family == 0x6a || family == 0x6b || family == 0x78 ||
+            family == 0x89 || lex480::rom::isTwinDelaysProgram(number) ||
+            (number == 83 && family == 0x82) || (number >= 84 && number <= 86 && family == 0x0f);
         if (imported && nativeController) {
             engine = lex480_controller_create_factory_control(path, control, fallback, imported, number,
                                                               Lex480FactoryControlMode::Native, error, sizeof(error));

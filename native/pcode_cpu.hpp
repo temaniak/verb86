@@ -40,7 +40,7 @@ struct BusWrite {
 
 class PcodeCpu {
 public:
-    enum class Watch { Off, Slave, Peak, PitchAperture, EqAperture, PrimeAperture };
+    enum class Watch { Off, Slave, Peak, PitchAperture, SlaveAperture, PrimeAperture };
     struct Register {
         std::string name;
         std::uint32_t offset;
@@ -75,6 +75,7 @@ public:
     std::span<const Register> registerNames() const { return names; }
     void bindZ80ImmediateWord(std::uint32_t address);
     void addZ80Call(std::uint16_t address, std::uint16_t target);
+    void addZ80BootWord(std::uint16_t address, std::uint8_t opcode, std::uint16_t target);
     void countInstructions(std::span<std::uint32_t> counters) { visits = counters; }
     void setWatch(Watch mode) {
         watch = mode;

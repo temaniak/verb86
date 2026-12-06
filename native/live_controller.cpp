@@ -2,6 +2,7 @@
 #include "ambience_controls.hpp"
 #include "effects_controls.hpp"
 #include "hsp_api.hpp"
+#include "mastering_controls.hpp"
 #include "pcode_cpu.hpp"
 #include "random_hall_controls.hpp"
 #include "rom_v410.hpp"
@@ -70,7 +71,9 @@ using Clock = std::chrono::steady_clock;
 using Pages = std::array<std::array<std::uint8_t, pageBytes>, 2>;
 
 enum class ControlFamily : std::uint8_t {
-    Prepared, LargeHall = 2, TwinDelays = 3, Effects = 5, RoomPlate = 6, PrimeTime = 0x25, RandomHall = 0x67, Ambience = 0x68
+    Prepared, LargeHall = 2, TwinDelays = 3, InOut = 4, Effects = 5, RoomPlate = 6, Doppler = 0x0b,
+    Pitch = 0x12, Panorama = 0x13, PrimeTime = 0x25, RandomHall = 0x67, Ambience = 0x68,
+    Compressor = 0x69, FrequencyDistression = 0x6a, FrequencyDynamics = 0x6b, PinkNoise = 0x78, Binaural = 0x89
 };
 
 std::span<const std::uint8_t> factoryRecord(const rom::Images& images, unsigned program) {
@@ -327,6 +330,7 @@ public:
     }
     unsigned editSpace() const noexcept { return maxEdits - queuedEdits; }
     std::uint32_t pitchReadout() const noexcept {
+        if (nativeFamily == ControlFamily::Pitch) return pitchDisplay[0] | (std::uint32_t{pitchDisplay[1]} << 9);
         if (!legacyHost) return 0;
         const auto& host = *legacyHost;
         const auto step = [&host](unsigned channel) {
@@ -395,6 +399,41 @@ private:
     void appendRandomHallRouting();
     bool editRandomHall();
     bool editLargeHall();
+    bool usesSpatialControl() const noexcept {
+        return nativeFamily == ControlFamily::InOut || nativeFamily == ControlFamily::Panorama ||
+            nativeFamily == ControlFamily::PinkNoise || nativeFamily == ControlFamily::Binaural;
+    }
+    void loadSpatialControl(const rom::Images&);
+    void runSpatialCommands(bool idlePass);
+    void appendSpatialControl(unsigned parameter, bool startup);
+    bool editSpatialControl();
+    void loadZ80Program(const rom::Images&, std::array<std::pair<unsigned, unsigned>, 2> overlays,
+                                std::array<unsigned, 2> programs);
+    void loadDoppler(const rom::Images&);
+    bool editDoppler();
+    unsigned dopplerPosition(unsigned parameter) const noexcept;
+    void appendDopplerPlay();
+    void loadPitch(const rom::Images&);
+    bool editPitch();
+    unsigned pitchPosition(unsigned parameter) const noexcept;
+    void appendPitchControl(unsigned parameter, bool startup);
+    void appendPitchShift(unsigned channel, bool glide);
+    void appendPitchSync(unsigned splice);
+    void startNativePitchSync(std::uint8_t splice);
+    void clockNativePitchSync();
+    void appendSlaveRam(unsigned processor, std::uint16_t address, std::initializer_list<std::uint8_t> data);
+    bool usesFrequencyDynamicsControl() const noexcept {
+        return nativeFamily == ControlFamily::FrequencyDistression || nativeFamily == ControlFamily::FrequencyDynamics;
+    }
+    void loadFrequencyDynamics(const rom::Images&);
+    void appendFrequencyDynamics(unsigned parameter, bool startup);
+    bool editFrequencyDynamics();
+    void loadCompressor(const rom::Images&);
+    void appendCompressor(unsigned parameter, bool startup);
+    bool editCompressor();
+    void loadMastering(const rom::Images&, unsigned program);
+    MasteringControls::Words masteringWords() const noexcept;
+    bool editMastering();
     void loadEffects(const rom::Images&);
     void appendEffects(unsigned parameter, bool startup);
     bool editEffects();
@@ -426,7 +465,7 @@ private:
     AmbienceControls::Words ambienceWords() const noexcept;
     void appendAmbienceSetup(const AmbienceControls::Words&);
     void loadHallCommandData(unsigned processor, std::uint8_t opcode);
-    void serviceHallPeak();
+    void serviceSlavePeaks();
     void appendZ80(unsigned processor, std::uint8_t command, std::span<const std::uint8_t> data,
                    std::uint8_t firstByte = 1);
     void appendZ80(unsigned processor, std::uint8_t command, std::initializer_list<std::uint8_t> data,
@@ -531,14 +570,29 @@ private:
     std::array<std::array<std::uint8_t, pageBytes>, 2> hallPrograms{};
     std::array<std::uint8_t, 256> hallStandby{};
     unsigned activeHallSize = 0;
-    unsigned hallPeakSubscribers = 0;
+    unsigned peakSubscribers = 0;
     struct Z80Command {
-        enum class Action : std::uint8_t { Mailbox, ResetHall, StartFreeze, WaitForFreezeFilter, FreezeGate };
+        enum class Action : std::uint8_t {
+            Mailbox, ResetHall, StartFreeze, WaitForFreezeFilter, FreezeGate, SlaveRam, PitchSync, PitchReadout
+        };
         unsigned processor;
         std::uint8_t opcode, firstByte, size;
         std::array<std::uint8_t, 12> data;
         Action action = Action::Mailbox;
+        std::uint16_t address = 0;
     };
+    void writeSlaveRam(const Z80Command&, bool startup);
+    void commitPitchReadout(const Z80Command&);
+    bool applyPitchCommands();
+    std::array<std::uint8_t, 24> pitchIntervals{};
+    std::array<std::uint8_t, 16> pitchPositiveSplices{};
+    std::array<std::uint8_t, 17> pitchNegativeSplices{};
+    std::array<std::array<std::uint16_t, 9>, 2> pitchMix{};
+    std::array<std::uint16_t, 2> pitchDisplay{}, pitchQueuedDisplay{};
+    unsigned pitchSplice = 0;
+    std::uint64_t pitchSyncEdge = 0;
+    bool dopplerNeedsSetup = true;
+    std::array<std::uint8_t, 15> dopplerTriggers{};
     struct NativeFreeze {
         enum class Phase { Finite, Entering, EnteringOneRampComplete, Complete, LeavingOneRampComplete };
         Phase phase = Phase::Finite;
@@ -580,6 +634,8 @@ private:
     bool dopplerBoard = false;
     PcodeCpu::Watch hostBusWatch = PcodeCpu::Watch::Off;
     unsigned masteringFamily = 0;
+    std::optional<MasteringControls> masteringControls;
+    std::uint32_t nativeXreg = 0;
     unsigned faderWords = 0;
     unsigned pitchPctl = 0;
     std::array<bool, 2> pitchSync{};
@@ -609,12 +665,25 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
             loadLargeHall(*imported);
         else if (nativeFamily == ControlFamily::Effects)
             loadEffects(*imported);
+        else if (nativeFamily == ControlFamily::Pitch)
+            loadPitch(*imported);
+        else if (nativeFamily == ControlFamily::Doppler)
+            loadDoppler(*imported);
         else if (nativeFamily == ControlFamily::PrimeTime)
             loadPrimeTime(*imported);
         else if (nativeFamily == ControlFamily::Ambience)
             loadAmbience(*imported);
         else if (nativeFamily == ControlFamily::RandomHall)
             loadRandomHall(*imported);
+        else if (usesSpatialControl())
+            loadSpatialControl(*imported);
+        else if (nativeFamily == ControlFamily::Compressor)
+            loadCompressor(*imported);
+        else if (usesFrequencyDynamicsControl())
+            loadFrequencyDynamics(*imported);
+        else if ((program == 83 && stock[1] == 0x82) ||
+                 (program >= 84 && program <= 86 && stock[1] == 0x0f))
+            loadMastering(*imported, program);
         else
             throw std::runtime_error("Unsupported native V4.10 algorithm");
         if (fault) throw std::runtime_error(errorText());
@@ -681,7 +750,8 @@ void Controller::loadPreparedHost(const std::filesystem::path& prepared, const r
         hostBusWatch = PcodeCpu::Watch::PitchAperture;
     }
     const bool parametricEq = masteringFamily == 0x32 || masteringFamily == 0x70;
-    if (parametricEq) hostBusWatch = PcodeCpu::Watch::EqAperture;
+    const bool frequencyDynamics = useRomFader && record[0] == 0 && (record[1] == 0x6a || record[1] == 0x6b);
+    if (parametricEq || frequencyDynamics) hostBusWatch = PcodeCpu::Watch::SlaveAperture;
     if (useRomFader && record[0] == 0 && record[1] == 0x25) hostBusWatch = PcodeCpu::Watch::PrimeAperture;
     host.setWatch(hostBusWatch);
     if (imported) {
@@ -1059,9 +1129,15 @@ bool Controller::hostBoundary() {
 #include "twin_delays_control.inc"
 #include "large_hall_control.inc"
 #include "effects_control.inc"
+#include "mastering_control.inc"
+#include "compressor_control.inc"
+#include "frequency_dynamics_control.inc"
 #include "prime_time_control.inc"
+#include "pitch_control.inc"
+#include "doppler_control.inc"
 #include "ambience_control.inc"
 #include "random_hall_control.inc"
+#include "spatial_control.inc"
 #include "random_hall_freeze.inc"
 
 void Controller::appendZ80(unsigned processor, std::uint8_t opcode, std::span<const std::uint8_t> data,
@@ -1082,13 +1158,14 @@ void Controller::appendZ80(unsigned processor, std::uint8_t opcode, std::span<co
 void Controller::advanceNativeEdit() {
     if (usesHallControl() && current.parameter == 0 && nextNativeCommand > 0) {
         const auto& done = nativeCommands[nextNativeCommand - 1];
-        if (done.opcode == 0x29) hallPeakSubscribers |= 1u << done.processor;
+        if (done.opcode == 0x29) peakSubscribers |= 1u << done.processor;
     }
     if (nextNativeCommand < nativeCommandCount &&
         nativeCommands[nextNativeCommand].action == Z80Command::Action::StartFreeze) {
         armFreezeTask();
         ++nextNativeCommand;
     }
+    if (nativeFamily == ControlFamily::Pitch && applyPitchCommands()) return;
     if (nextNativeCommand == nativeCommandCount) {
         nextNativeCommand = nativeCommandCount = 0;
         editing = false;
@@ -1103,6 +1180,10 @@ void Controller::advanceNativeEdit() {
         return;
     }
     nativeFreeze.editWake = 0;
+    if (nativeFamily == ControlFamily::Pitch && !slaves[message.processor].interruptDone(cursor)) {
+        waitingSlave = message.processor;
+        return;
+    }
     ++nextNativeCommand;
     if (message.action == Z80Command::Action::ResetHall) {
 #ifdef LEX480_HALL_RESET_PROBE
@@ -1195,6 +1276,10 @@ void Controller::pumpHost() {
         if (freezeRunnable()) runFreeze();
         if (fault || freeze.slave >= 0) return;
     }
+    if (pitchSyncEdge) {
+        clockNativePitchSync();
+        return;
+    }
     if (waitingSlave >= 0 && !slaves[waitingSlave].interruptDone(cursor)) return;
     if (freeze.foregroundWake > irqNumber) return;
     if (nativeFreeze.editWake) {
@@ -1233,7 +1318,8 @@ void Controller::pumpHost() {
             }
         }
         if (editTwinDelays() || editLargeHall() || editEffects() || editPrimeTime() || editAmbience() ||
-            editRandomHall()) return;
+            editRandomHall() || editSpatialControl() || editPitch() || editDoppler() || editMastering() ||
+            editCompressor() || editFrequencyDynamics()) return;
     }
     if (!legacyHost) {
         fail("No control path for native program", current.parameter);
@@ -1308,7 +1394,7 @@ void Controller::pumpHost() {
             return;
         }
         if (pitchBoard && pitchHostWait()) return;
-        if (hostBusWatch == PcodeCpu::Watch::EqAperture &&
+        if (masteringFamily && hostBusWatch == PcodeCpu::Watch::SlaveAperture &&
             (host.pc() == 0x6e4a2 || host.pc() == 0x6ed98)) {
             // TST.B $1f06(A2) waits until the Z80 has consumed its command.
             const auto base = host.reg(hostA2);
@@ -1457,8 +1543,8 @@ unsigned Controller::timer(std::uint64_t deadline, const std::uint32_t* input) {
         } else if (resetProbe.loaderGuard) {
             emit(irq, -1, ProbePeakExit, 0x67218, 0x421, 1, 0);
 #endif
-        } else if (usesHallControl()) {
-            serviceHallPeak();
+        } else if (usesHallControl() || usesFrequencyDynamicsControl()) {
+            serviceSlavePeaks();
         } else {
             // These programs sample input peaks on IRQ5 and have no DSP peak subscriptions.
             const auto peakWord = (std::uint32_t{peak[0]} << 24) | (std::uint32_t{peak[1]} << 16);
@@ -1565,7 +1651,7 @@ unsigned Controller::feedbackFrame(const std::uint32_t* input, std::int32_t* out
     std::array<const unsigned char*, 2> pages{};
 #endif
     const auto* xfer = legacyHost ? legacyHost->ram().data() + 0xc0010 : nullptr;
-    std::uint32_t xregIn = 0;
+    std::uint32_t xregIn = nativeXreg >> 6;
     for (unsigned index = 0; index < words; ++index) {
         const auto tick = start + index;
         if (tick == fence) {
@@ -1670,7 +1756,8 @@ int Controller::render(const std::uint32_t* input, std::int32_t* output, unsigne
     for (unsigned i = 0; i < editCount; ++i) {
         const auto& edit = edits[i];
         const bool validWord = edit.parameter == lex480LarcActionEdit
-            ? (pitchBoard || dopplerBoard) && edit.value == 1
+            ? (pitchBoard || dopplerBoard || nativeFamily == ControlFamily::Pitch ||
+               nativeFamily == ControlFamily::Doppler) && edit.value == 1
             : edit.value <= 0xffff && edit.parameter < faderWords;
         if (edit.offset >= count || (i > 0 && edit.offset < edits[i - 1].offset) || !validWord) {
             fail("Invalid native automation offset, order, index or value");
