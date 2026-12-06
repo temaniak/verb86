@@ -579,7 +579,7 @@ static void chooseJuceMenuItem(NSView* peer, NSString* title, bool settle = true
     if (settle) pumpUI(.12);
 }
 
-static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version) {
+static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version, bool masteringOnly = false) {
     require(AudioUnitInitialize(au) == noErr, "Initialize the AU for the JUCE editor");
     const auto factory = cocoaFactory(au);
     NSView* view = [factory uiViewForAudioUnit:au withSize:NSMakeSize(768, 512)];
@@ -593,6 +593,26 @@ static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version) {
     [window.contentView addSubview:view];
     [window orderBack:nil];
     const ScopedSyntheticHitTest hitTest(window);
+    if (masteringOnly) {
+        pumpUI(.16);
+        clickPeer(view, peer, 134, 180);
+        chooseJuceMenuItem(peer, @"9 MASTERING");
+        clickPeer(view, peer, 473, 161);
+        require(presetNumber(au) == 81, "Mastering key 1 recalls In/Out");
+        clickPeer(view, peer, 534, 161);
+        require(presetNumber(au) == 81, "Mastering key 2 is unavailable");
+        clickPeer(view, peer, 595, 161);
+        require(presetNumber(au) == 83, "Mastering key 3 recalls PONS Adjust");
+        clickPeer(view, peer, 174, 76);
+        for (NSString* title in @[@"9.1 THE IN_OUT", @"9.3 PONS ADJUST", @"9.4 MS DECODE",
+                                  @"9.5 INVERT L-R", @"9.6 CHANNEL SWAP", @"9.0 PANORAMA"])
+            require(menuItem((id<NSAccessibility>)peer, title) != nil, "Missing Mastering picker entry");
+        require(!menuItem((id<NSAccessibility>)peer, @"9.2 STEREO ADJST"), "Picker exposes Stereo Adjust");
+        [view removeFromSuperview];
+        [window close];
+        std::puts("Mastering picker: 9.1, 9.3, 9.4, 9.5, 9.6, 9.0. Key 2 retained 9.1.");
+        return;
+    }
     __block bool resizing = false;
     __block unsigned notifications = 0;
     const id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSViewFrameDidChangeNotification object:view
@@ -724,7 +744,8 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         const bool bankAudit = argc == 4 && std::strcmp(argv[1], "--banks") == 0;
         const bool dragAudit = argc == 4 && std::strcmp(argv[1], "--drag") == 0;
-        const bool juceAudit = argc == 4 && std::strcmp(argv[1], "--juce") == 0;
+        const bool masteringAudit = argc == 4 && std::strcmp(argv[1], "--mastering") == 0;
+        const bool juceAudit = masteringAudit || (argc == 4 && std::strcmp(argv[1], "--juce") == 0);
         const char* binaryPath = argv[bankAudit || dragAudit || juceAudit ? 2 : 1];
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
@@ -759,7 +780,7 @@ int main(int argc, char** argv) {
             try {
                 if (bankAudit) auditBanks(au, argv[3], version);
                 else if (dragAudit) auditDrags(au, version, static_cast<unsigned>(std::strtoul(argv[3], nullptr, 10)));
-                else auditJuce(au, argv[3], version);
+                else auditJuce(au, argv[3], version, masteringAudit);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "%s\n", error.what());
                 status = 9;

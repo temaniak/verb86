@@ -399,8 +399,10 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     case kAudioUnitProperty_FactoryPresets: {
         if (!data || !size || *size < sizeof(CFArrayRef)) return kAudioUnitErr_InvalidPropertyValue;
         std::array<const void*, factory::presets.size()> entries;
-        for (unsigned i = 0; i < entries.size(); ++i) entries[i] = &factory::presets[i].au;
-        const auto list = CFArrayCreate(nullptr, entries.data(), entries.size(), nullptr);
+        CFIndex count = 0;
+        for (const auto& preset : factory::presets)
+            if (factory::available(preset)) entries[count++] = &preset.au;
+        const auto list = CFArrayCreate(nullptr, entries.data(), count, nullptr);
         return list ? copyProperty(data, size, list) : OSStatus{kAudio_MemFullError};
     }
     case kAudioUnitProperty_PresentPreset: {
@@ -464,7 +466,8 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         if (!array) return kAudio_MemFullError;
 #ifdef LEX480_FACTORY_REVERBS
         if (element == program) {
-            for (const auto& preset : factory::presets) CFArrayAppendValue(array, preset.au.presetName);
+            for (const auto& preset : factory::presets)
+                CFArrayAppendValue(array, factory::available(preset) ? preset.au.presetName : CFSTR("Unavailable"));
             return copyProperty(data, size, array);
         }
 #endif
@@ -541,7 +544,8 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
 #ifdef LEX480_FACTORY_REVERBS
         if (id == program) {
             for (unsigned i = 0; i < factory::presets.size(); ++i) {
-                if (CFStringCompare(request.inString, factory::presets[i].au.presetName, kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
+                if (factory::available(factory::presets[i]) &&
+                    CFStringCompare(request.inString, factory::presets[i].au.presetName, kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
                     request.outValue = i;
                     *size = sizeof(request);
                     return noErr;

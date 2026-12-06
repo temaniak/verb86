@@ -1,5 +1,7 @@
 #pragma once
 
+#include "factory_availability.hpp"
+
 #include <array>
 #include <cstdint>
 
@@ -11,6 +13,10 @@ struct Preset {
     std::array<unsigned, 25> words;
 };
 #include "firmware-presets.inc"
+
+inline bool available(const Preset& preset) noexcept {
+    return publishedFactoryNumber(preset.identity.number);
+}
 static_assert(presets.size() <= 256);
 }
 

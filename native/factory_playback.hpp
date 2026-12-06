@@ -150,7 +150,8 @@ template<typename Unit>
 unsigned parameterWord(const Unit& unit, unsigned id, float value) noexcept {
 #ifdef LEX480_FACTORY_REVERBS
     if (id == program) {
-        return value >= 0 && value < factory::presets.size() && value == std::floor(value)
+        return value >= 0 && value < factory::presets.size() && value == std::floor(value) &&
+                       factory::available(factory::presets[static_cast<unsigned>(value)])
                    ? static_cast<unsigned>(value) : larc::invalid;
     }
     const auto& control = larc::controls[id];

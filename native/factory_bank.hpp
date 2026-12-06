@@ -265,6 +265,7 @@ public:
     template<typename Notify>
     bool select(unsigned position, std::atomic<std::uint64_t>& selectedBoard,
                 bool controlThread, bool resetFactory, Notify notify) {
+        if (!available(presets[position])) return false;
         const unsigned board = presets[position].board;
         auto token = desired(board);
         bool newState = false;

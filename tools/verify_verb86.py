@@ -62,8 +62,7 @@ def compare(reference, candidate, rom, out, jobs):
     def contract(image):
         return subprocess.check_output([host, "--factory-contract", image], text=True)
     ref_menu = contract(ref_bin)
-    if contract(binary) != ref_menu:
-        raise ValueError("Program/FactoryPresets or live parameter metadata differs")
+    candidate_menu = contract(binary)
     menus = [s for s in ref_menu.splitlines() if not s.startswith("parameter\t")]
     wanted = [f"Program {len(catalog)}, FactoryPresets {len(catalog)}",
               *(f"{i}\t{p['number']}\t{p['slot']} {p['name']}" for i, p in enumerate(catalog))]
@@ -79,6 +78,20 @@ def compare(reference, candidate, rom, out, jobs):
             raise ValueError(f"Missing native fader in {preset['slot']}")
     if sorted(p["program_index"] for b in banks for p in b["programs"]) != list(range(len(catalog))):
         raise ValueError("Bank browser does not cover the factory catalog")
+    # Compare each surviving slot at its historical Program index, including its
+    # entire per-program parameter contract. Withdrawn indices remain reserved.
+    closed = {i: p for i, p in enumerate(catalog) if p["slot"] == "9.2"}
+    active = [(i, p) for i, p in enumerate(catalog) if i not in closed]
+    expected = [f"Program {len(catalog)}, FactoryPresets {len(active)}"]
+    for row in ref_menu.splitlines()[1:]:
+        fields = row.split("\t")
+        index = int(fields[1] if fields[0] == "parameter" else fields[0])
+        if index not in closed:
+            expected.append(row)
+        elif fields[0] != "parameter":
+            expected.append(f"reserved\t{index}\tUnavailable")
+    if candidate_menu.splitlines() != expected:
+        raise ValueError("Candidate factory availability, Program indices or live parameter metadata differs")
     signal = stimulus()
     with tempfile.TemporaryDirectory(prefix="verb86-au-ab-") as name:
         work = Path(name)
@@ -116,21 +129,23 @@ def compare(reference, candidate, rom, out, jobs):
                             passed=match and len(samples) == 2*len(signal) and bool(samples.any()))
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             programs = []
-            for result in pool.map(render, enumerate(catalog)):
+            for result in pool.map(render, active):
                 programs.append(result)
                 if len(programs) % 24 == 0:
-                    print(f"{len(programs)}/{len(catalog)} programs compared", flush=True)
+                    print(f"{len(programs)}/{len(active)} programs compared", flush=True)
     report = dict(reference=str(ref_bin), candidate=str(binary), reference_sha256=digest(ref_bin.read_bytes()),
                   candidate_sha256=digest(binary.read_bytes()), manufacturer=ident["manufacturer"], subtype=ident["subtype"],
                   architectures=subprocess.check_output(["lipo", "-archs", binary], text=True).split(),
                   host_architecture=os.uname().machine, rate=RATE, block=BLOCK, stimulus_sha256=digest(signal.tobytes()),
-                  parameter_contract_sha256=digest(ref_menu.encode()), exposed_parameter_ids=sorted(set.union(*ids.values())),
+                  parameter_contract_sha256=digest(candidate_menu.encode()),
+                  exposed_parameter_ids=sorted(set.union(*(ids[i] for i, _ in active))),
+                  program_positions=len(catalog), reserved_programs={i: p["slot"] for i, p in closed.items()},
                   banks=len(banks), algorithms=len(layouts), pages=sum(map(len, layouts.values())), resources_compared=len(paths),
-                  catalog_count=len(catalog), passed=sum(p["passed"] for p in programs), programs=programs)
+                  catalog_count=len(active), passed=sum(p["passed"] for p in programs), programs=programs)
     report_path = out / "full-au-comparison.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"{report['passed']}/{len(catalog)} passed. {report_path}", flush=True)
-    return report["passed"] == len(catalog)
+    print(f"{report['passed']}/{len(active)} passed. {report_path}", flush=True)
+    return report["passed"] == len(active)
 
 
 if __name__ == "__main__":

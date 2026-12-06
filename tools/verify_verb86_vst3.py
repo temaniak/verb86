@@ -25,11 +25,13 @@ def compare(host, vst, au_report, au_host, rom, out, slots, arch, jobs):
         raise ValueError("The A/B input changed")
     launch = ["/usr/bin/arch", "-" + arch] if arch else []
     menu = subprocess.check_output([*launch, host, vst, "--menu"], text=True).splitlines()
-    expected = [f"programs\t{len(baseline['programs'])}",
-                *(f"program\t{p['program']}\t{p['slot']} {p['name']}" for p in baseline["programs"])]
+    titles = {p["program"]: f"{p['slot']} {p['name']}" for p in baseline["programs"]}
+    titles.update({int(i): "Unavailable" for i in baseline.get("reserved_programs", {})})
+    count = baseline.get("program_positions", len(titles))
+    expected = [f"programs\t{count}", *(f"program\t{i}\t{titles[i]}" for i in range(count))]
     if [row for row in menu if row.startswith("program")] != expected:
         raise ValueError("VST3 factory program list differs from AU")
-    contract = subprocess.check_output([au_host, "--factory-contract", reference], text=True)
+    contract = subprocess.check_output([au_host, "--factory-contract", baseline["candidate"]], text=True)
     names = {int(row[2]):row[3] for row in (v.split("\t") for v in contract.splitlines()) if row[0] == "parameter"}
     params = {int(row[1]):row[2] for row in (v.split("\t") for v in menu) if row[0] == "parameter"}
     if not all(params.get(identifier) == label for identifier, label in names.items()):
@@ -43,6 +45,8 @@ def compare(host, vst, au_report, au_host, rom, out, slots, arch, jobs):
     # The Delay AU coordinate is milliseconds truncated to the ROM's hundredth.
     live_edits = {"1.1": (0, 62, 31/255), "6.2": (2, (4096*832//100)/100, 4096/16363),
                   "11.1": (57, 128, 128/255), "15.1": (91, 128, 128/255), "9.2": (209, 176, 176/220)}
+    if "9.2" in baseline.get("reserved_programs", {}).values():
+        live_edits["9.4"] = live_edits.pop("9.2")
     with tempfile.TemporaryDirectory(prefix="verb86-vst3-ab-") as name:
         work = Path(name)
         selection = work / "rom.txt"

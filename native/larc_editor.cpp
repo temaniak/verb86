@@ -1,4 +1,6 @@
 #include "larc_editor.hpp"
+#include "factory_availability.hpp"
+#include <algorithm>
 #include "larc_parameters.hpp"
 #include "rom_v410.hpp"
 #include <array>
@@ -8,7 +10,21 @@
 namespace {
 
 struct BrowserProgram { std::int32_t number; unsigned key, algorithm; const char* title; };
-struct BrowserBank { int number; const char* title; std::span<const BrowserProgram> programs; };
+struct BrowserBank {
+    int number;
+    const char* title;
+    std::array<BrowserProgram, 10> entries{}; // Physical LARC keys 1–9 and 0.
+    std::span<const BrowserProgram> programs;
+
+    template<std::size_t N>
+    BrowserBank(int bank, const char* label, const BrowserProgram (&source)[N]) : number(bank), title(label) {
+        static_assert(N <= 10);
+        const auto end = std::copy_if(std::begin(source), std::end(source), entries.begin(),
+            [](const auto& p) { return factory::publishedFactoryNumber(p.number); });
+        programs = {entries.begin(), end};
+    }
+    BrowserBank(const BrowserBank&) = delete;
+};
 struct PageFader { std::uint32_t id; const char* shortName; const char* actionTitle = nullptr; };
 using LarcPage = std::array<PageFader, 6>;
 struct BrowserLayout { unsigned algorithm; std::span<const LarcPage> pages; const char* name; };

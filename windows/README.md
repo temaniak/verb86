@@ -1,6 +1,6 @@
 # verb86 by NK Stuff
 
-The macOS AU and the macOS/Windows VST3 use the full 480L 4.10 factory bank, LARC scales, controller, HSP and JUCE editor. The verified 1.13.0 source catalog contains 144 programs across 16 banks and 18 algorithms. The menu retains the original slot numbers and released Program order. External firmware is selected in the editor. Audio is stereo at 48 kHz, with one sample of pipeline latency.
+The macOS AU and the macOS/Windows VST3 use the full 480L 4.10 factory bank, LARC scales, controller, HSP and JUCE editor. The verified 1.13.0 source catalog contains 144 programs across 16 banks and 18 algorithms. The working bank exposes 143 presets. Stereo Adjust 9.2 is hidden in the LARC picker and the AU factory list. Its published Program coordinate 139 reads `Unavailable` in indexed host menus. All other slots retain their original numbers and positions. External firmware is selected in the editor. Audio is stereo at 48 kHz, with one sample of pipeline latency.
 
 The source of the bank and the render loop is in `native/factory_bank.hpp` and `native/factory_playback.hpp`. The two plugin backends connect the same `native/larc_editor.cpp` to their host. VST3 exports the native IDs 0–244, including Program at ID 1. IDs 245 and 246 expose the editor’s Kill Dry and button action to host automation. JUCE provides the VST3 bypass and the standard factory program list. The set of VST3 host parameter IDs is fixed. The LARC panel shows the pages and active faders for the selected program.
 
@@ -26,7 +26,7 @@ cmake --build "$BUILD" --config Release --target Lex480Probe_VST3 Lex480Vst3Host
 
 ## Internal host
 
-The Mac comparison checks the standard VST3 factory program list and numeric parameter IDs, then compares stereo PCM to the audited AU on the same input. It triggers Doppler Play inside the render and compares live edits on Hall, Twin Delays, Random Hall, Prime Time and Stereo Adjust. Use `--arch x86_64 --slots 1.1 6.2` for a targeted translated-Intel run. The same test host accepts `--state` for session recall and `--gui` to instantiate the editor across three factory selections.
+The Mac comparison checks the standard VST3 factory program list and numeric parameter IDs, then compares stereo PCM to the audited AU on the same input. It triggers Doppler Play inside the render and compares live edits on Hall, Twin Delays, Random Hall, Prime Time and MS Decode (9.4). Use `--arch x86_64 --slots 1.1 6.2` for a targeted translated-Intel run. The same test host accepts `--state` for session recall and `--gui` to instantiate the editor across three factory selections.
 
 ```sh
 python3 tools/verify_verb86_vst3.py --host "$VSTHOST" --vst "$VST" \

@@ -30,7 +30,14 @@ try {
     finally { $hash.Dispose() }
     if ($actual -ne $report.stimulus_sha256) { throw "Input differs from the AU reference stimulus" }
     $menu = @(& $hostExe $plugin --menu)
-    if ($LASTEXITCODE -or $menu[0] -ne "programs`t$($report.catalog_count)") { throw "Wrong VST3 program count" }
+    $positions = if ($null -ne $report.program_positions) { $report.program_positions } else { $report.catalog_count }
+    if ($LASTEXITCODE -or $menu[0] -ne "programs`t$positions") { throw "Wrong VST3 program count" }
+    if ($null -ne $report.reserved_programs) {
+        foreach ($entry in $report.reserved_programs.PSObject.Properties) {
+            $index = [int]$entry.Name
+            if ($menu[1+$index] -cne "program`t$index`tUnavailable") { throw "Reserved Program $index has a factory name" }
+        }
+    }
     $pcm = Join-Path $work.FullName 'output.pcm'
     foreach ($p in $report.programs) {
         if ($menu[1+$p.program] -cne "program`t$($p.program)`t$($p.slot) $($p.name)") {

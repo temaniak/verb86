@@ -155,6 +155,54 @@ void stateRecall(juce::AudioPluginInstance& p) {
     p.releaseResources();
 }
 
+// Exchange real host state chunks between two plug-in versions.
+void stateFile(juce::AudioPluginInstance& p, int initial, const juce::File& file, int expected = -1) {
+    constexpr int block = 128;
+    recall(p, initial, block);
+    juce::MemoryBlock state;
+    if (expected < 0) {
+        p.getStateInformation(state);
+        require(state.getSize() && file.replaceWithData(state.getData(), state.getSize()), "Could not save VST3 state");
+    } else {
+        require(file.loadFileAsData(state) && state.getSize(), "Could not read VST3 state");
+        p.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        p.releaseResources();
+        p.prepareToPlay(rate, block);
+        juce::AudioBuffer<float> data(2, block);
+        data.clear();
+        juce::MidiBuffer midi;
+        p.processBlock(data, midi);
+        const auto actual = juce::roundToInt(parameter(p, 1).getValue() * (p.getNumPrograms() - 1));
+        require(actual == expected && p.getCurrentProgram() == expected, "Wrong restored VST3 program");
+        std::cout << "Restored " << expected << ' ' << p.getProgramName(expected) << '\n';
+    }
+    p.releaseResources();
+}
+
+void rejectProgram(juce::AudioPluginInstance& p, int reserved, int initial) {
+    constexpr int block = 128;
+    recall(p, initial, block);
+    juce::MemoryBlock before;
+    p.getStateInformation(before);
+    auto& program = parameter(p, 1);
+    const auto value = static_cast<float>(reserved) / (p.getNumPrograms() - 1);
+    require(program.getText(value, 80) == "Unavailable" && p.getProgramName(reserved) == "Unavailable",
+            "Reserved program has a factory name");
+    for (bool useList : {true, false}) {
+        if (useList) p.setCurrentProgram(reserved);
+        else program.setValueNotifyingHost(value);
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> data(2, block);
+        data.clear();
+        p.processBlock(data, midi);
+        juce::MemoryBlock after;
+        p.getStateInformation(after);
+        require(before == after, "Reserved VST3 selection changed the saved processor state");
+    }
+    std::cout << "Reserved " << reserved << ", retained " << initial << ' ' << p.getProgramName(initial) << '\n';
+    p.releaseResources();
+}
+
 void gui(juce::AudioPluginInstance& p) {
     p.prepareToPlay(rate, 128);
     for (int index : {0, p.getNumPrograms()-1, 1}) {
@@ -171,7 +219,7 @@ void gui(juce::AudioPluginInstance& p) {
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI juce;
     try {
-        require(argc >= 2, "Usage: Lex480Vst3Host bundle [--menu | --gui | --render index input output block actionFrame [editID normalized]]");
+        require(argc >= 2, "Usage: Lex480Vst3Host bundle [--menu | --gui | --state | --state-out index file | --state-in initial file expected | --reject-program reserved initial | --render index input output block actionFrame [editID normalized]]");
         juce::AudioPluginFormatManager manager;
         manager.addFormat(std::make_unique<juce::VST3PluginFormat>());
         juce::OwnedArray<juce::PluginDescription> found;
@@ -184,6 +232,12 @@ int main(int argc, char** argv) {
         if (argc == 2) smoke(*unit);
         else if (argc == 3 && std::string_view(argv[2]) == "--menu") menu(*unit);
         else if (argc == 3 && std::string_view(argv[2]) == "--state") stateRecall(*unit);
+        else if (argc == 5 && std::string_view(argv[2]) == "--state-out")
+            stateFile(*unit, std::stoi(argv[3]), juce::File(argv[4]));
+        else if (argc == 6 && std::string_view(argv[2]) == "--state-in")
+            stateFile(*unit, std::stoi(argv[3]), juce::File(argv[4]), std::stoi(argv[5]));
+        else if (argc == 5 && std::string_view(argv[2]) == "--reject-program")
+            rejectProgram(*unit, std::stoi(argv[3]), std::stoi(argv[4]));
         else if (argc == 3 && std::string_view(argv[2]) == "--gui") gui(*unit);
         else if ((argc == 8 || argc == 10) && std::string_view(argv[2]) == "--render")
             render(*unit, std::stoi(argv[3]), argv[4], argv[5], std::stoi(argv[6]), std::stoi(argv[7]),

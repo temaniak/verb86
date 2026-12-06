@@ -69,7 +69,9 @@ public:
     int getNumPrograms() override { return static_cast<int>(factory::presets.size()); }
     int getCurrentProgram() override { return static_cast<int>(unit.publicWord(larc::program)); }
     const juce::String getProgramName(int i) override {
-        return juce::isPositiveAndBelow(i, getNumPrograms()) ? factory::presets[i].identity.title : "";
+        if (!juce::isPositiveAndBelow(i, getNumPrograms())) return {};
+        const auto& preset = factory::presets[i];
+        return factory::available(preset) ? preset.identity.title : "Unavailable";
     }
     void setCurrentProgram(int i) override {
         if (juce::isPositiveAndBelow(i, getNumPrograms())) select(static_cast<unsigned>(i), false, false);
@@ -177,9 +179,18 @@ public:
                 (w != c.factoryOnlyWord || factory::presets[positions[c.board]].words[c.index] != w)) return;
             words[id] = w;
         }
-        for (const int b : {1-active, active}) select(positions[b], false, false);
-        for (unsigned id = 0; id < words.size(); ++id)
-            if (id != larc::program && unit.hasFader(id)) unit.setWord(id, words[id], unit.tokenFor(id));
+        for (const int b : {1-active, active}) {
+            // An old state can name a withdrawn preset on either board.
+            // Keep that board's current program and its own parameter values.
+            const auto position = factory::available(factory::presets[positions[b]])
+                                ? static_cast<unsigned>(positions[b]) : factory::Bank::index(b, unit.bank.desired(b));
+            select(position, false, false);
+        }
+        for (unsigned id = 0; id < words.size(); ++id) {
+            if (id == larc::program || !unit.hasFader(id)) continue;
+            if (factory::available(factory::presets[positions[larc::controls[id].board]]))
+                unit.setWord(id, words[id], unit.tokenFor(id));
+        }
         unit.killDry.store(killed);
     }
 
@@ -310,7 +321,8 @@ juce::String Parameter::getText(float v, int length) const {
 float Parameter::getValueForText(const juce::String& text) const {
     if (id == larc::program) {
         for (unsigned i = 0; i < factory::presets.size(); ++i)
-            if (text.equalsIgnoreCase(factory::presets[i].identity.title)) return processor.normalized(id, i);
+            if (factory::available(factory::presets[i]) && text.equalsIgnoreCase(factory::presets[i].identity.title))
+                return processor.normalized(id, i);
     } else if (id >= killID) {
         if (text.equalsIgnoreCase("On")) return 1;
         if (text.equalsIgnoreCase("Off")) return 0;
