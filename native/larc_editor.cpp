@@ -350,12 +350,11 @@ public:
         const auto controlFont = font(16, true);
         const auto screenFont = font(25, true, true);
         setName("480 LARC");
-        label(heading, "lex480-heading", "480", {32, 14, 80, 33}, font(29, true));
+        label(heading, "lex480-heading", "verb86", {32, 14, 84, 33}, font(25, true));
         label(scaleText, "lex480-scale", "75%", {155, 20, 51, 22}, controlFont, Justification::centred);
         label(mixText, "lex480-mix-label", "DRY / WET", {348, 20, 91, 22}, controlFont, Justification::centred);
         label(detail, "lex480-detail", "", {44, 96, 667, 28}, font(22, true, true), Justification::centredLeft, paper);
         label(pageText, "lex480-page", "", {521, 70, 162, 28}, font(22, true, true), Justification::centred, paper);
-        label(keypadText, "lex480-keypad-label", "PROGRAM", {320, 169, 118, 29}, keyFont, Justification::centred);
 
         button(smaller, "lex480-scale-down", juce::String::fromUTF8("−"), {122, 17, 29, 26}, Face::Key, controlFont, [this] { changeZoom(-1); });
         button(bigger, "lex480-scale-up", "+", {210, 17, 29, 26}, Face::Key, controlFont, [this] { changeZoom(1); });
@@ -386,18 +385,18 @@ public:
 
         button(program, "lex480-program", "", {43, 60, 416, 32}, Face::ScreenLabel, screenFont, [this] { showPrograms(); });
         program.setTitle("Bank and Program");
-        button(bank, "lex480-bank", "", {34, 147, 258, 37}, Face::Caption, font(25, true), [this] { showBanks(); });
+        button(bank, "lex480-bank", "", {34, 147, 389, 37}, Face::Caption, font(25, true), [this] { showBanks(); });
         bank.setTitle("Bank");
-        button(cfg, "lex480-cfg", "Single", {34, 192, 154, 30}, Face::Key, controlFont, [this] { showConfigurations(); });
+        button(cfg, "lex480-cfg", "Single", {34, 190, 154, 34}, Face::Key, controlFont, [this] { showConfigurations(); });
         cfg.setTitle("Configuration");
         for (unsigned i = 0; i < machines.size(); ++i) {
             const auto name = i == 0 ? "A" : "B";
             button(machines[i], juce::String("lex480-mach-") + (i == 0 ? "a" : "b"), name,
-                   {196 + static_cast<int>(i) * 51, 192, 45, 30}, Face::Machine, keyFont,
+                   {196 + static_cast<int>(i) * 51, 190, 45, 34}, Face::Machine, keyFont,
                    [this, i] { selectMachine(i); });
             machines[i].setTitle(juce::String("Edit Machine ") + name);
         }
-        button(monitor, "lex480-monitor", "Main", {315, 191, 126, 34}, Face::TwoLineKey, font(15, true),
+        button(monitor, "lex480-monitor", "Main", {300, 190, 123, 34}, Face::TwoLineKey, font(15, true),
                [this] { showMonitoring(); });
         button(previous, "lex480-page-back", juce::String::fromUTF8("‹"), {471, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(-1); });
         previous.setTitle("Previous Page");
@@ -497,7 +496,7 @@ private:
         g.setColour(rule);
         g.drawRect(10, 10, 748, 492);
         g.fillRect(11, 233, 746, 1);
-        g.fillRect(306, 151, 1, 63);
+        g.fillRect(434, 147, 1, 77);
     }
 
     void timerCallback(int id) override {
@@ -909,7 +908,7 @@ private:
     unsigned zoom = initialZoom, pending = larc::invalid;
     std::array<int, 2> machinePages{}, viewedPrograms{-1, -1};
     FaderLook faderLook;
-    juce::Label heading, scaleText, mixText, detail, pageText, keypadText;
+    juce::Label heading, scaleText, mixText, detail, pageText;
     MixReadout wet;
     PanelButton smaller, bigger, romInput, drier, wetter, kill, program, bank, cfg, monitor, previous, next;
     std::array<PanelButton, 2> machines;
