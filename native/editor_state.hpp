@@ -12,7 +12,7 @@ struct EditorState {
     std::uint32_t killDry;
     std::uint32_t romStatus;
     std::uint32_t romReady;
-    std::array<std::uint16_t, 256> words;
+    std::array<std::uint16_t, 320> words;
     std::uint32_t pitchSteps = UINT32_MAX;
     Routing route;
     std::uint8_t machine = 0;

@@ -76,13 +76,13 @@ def stock_and_edit(out, position, preset, edit, environment, temporary):
     algorithm = preset["algorithm"]
     number = preset["number"]
     faders = {int(index): identifier for index, identifier in preset["parameter_ids"].items()}
-    count = 46 if algorithm == 3 else len(faders) + 22
+    count = 47 if algorithm == 3 else len(faders) + 23
     defaults = [(0, f"get {identifier} {automation_value(algorithm, index, preset['words'][index])}")
                 for index, identifier in faders.items()]
     signal = stimulus(preset)
     start = [(0, f"program {position}"), (0, "init 0"), (0, "rom-read 2 1"),
              (0, f"present {number}"), (0, f"count {count}"), *defaults]
-    reference_source = {**preset, "capture": preset["prepared"]} if algorithm in (0x0f, 0x82) else preset
+    reference_source = {**preset, "capture": preset["prepared"]} if algorithm in (0x0f, 0x32, 0x70, 0x82) else preset
     actions = ()
     if algorithm == 0x0b:
         start.append((DOPPLER_PLAY, "doppler-play 1"))
@@ -124,7 +124,7 @@ def stock_and_edit(out, position, preset, edit, environment, temporary):
     return values
 
 
-def audit(out, previous, slots=None):
+def audit(out, previous, slots=None, *, previous_verb86=None):
     catalogue = json.loads((out / "catalog.json").read_text())
     old = json.loads((previous / "catalog.json").read_text())
     rom = load_catalog()
@@ -149,6 +149,8 @@ def audit(out, previous, slots=None):
             edits[p["slot"]] = (8192, 0, 0)
         if p["algorithm"] == 0x0f:
             edits[p["slot"]] = (8192, 0, p["words"][0] + 6)
+        if p["algorithm"] in (0x32, 0x70):
+            edits[p["slot"]] = (8192, 5, 48)
         if p["algorithm"] == 0x82:
             edits[p["slot"]] = (8192, 12, 0)
     results = {"au_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "sample_rate": 48000,
@@ -172,7 +174,14 @@ def audit(out, previous, slots=None):
                 else:
                     signal = audio(48000, [4096, 28672])
                     plan = [(0, f"program {index}"), (0, "init 0"), (0, "rom-read 2 1")]
-                    before, _ = host_run(previous, work / slot / "before", signal, plan, env=environment, block=BLOCK)
+                    # The prior verb86 release provides the audible baseline
+                    # for the published programs. Its internal 9.2 is available
+                    # only in the companion reference probe.
+                    prior = {}
+                    if previous_verb86 and slot != "9.2":
+                        prior["binary"], prior["host"] = previous_verb86
+                    before, _ = host_run(previous, work / slot / "before", signal, plan,
+                                         env=environment, block=BLOCK, **prior)
                     after, _ = host_run(out, work / slot / "after", signal, plan, env=environment, block=BLOCK)
                     match = bool(np.array_equal(before, after))
                     values = {"factory_pcm": match, "ok": match}
@@ -195,5 +204,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=CANDIDATE)
     parser.add_argument("--previous", type=Path, default=PREVIOUS)
     parser.add_argument("--slots", nargs="+")
+    parser.add_argument("--previous-verb86", type=Path, nargs=2, metavar=("BINARY", "HOST"),
+                        help="Use the previous production AU and its matching test host for published slots")
     args = parser.parse_args()
-    raise SystemExit(0 if audit(args.out.resolve(), args.previous.resolve(), args.slots) else 1)
+    raise SystemExit(0 if audit(args.out.resolve(), args.previous.resolve(), args.slots,
+                                previous_verb86=args.previous_verb86) else 1)

@@ -8,16 +8,10 @@
 
 namespace lex480 {
 
-class MasteringControls {
+class MasteringCurves {
 public:
-    using Words = std::array<std::uint16_t, 21>;
-
-    MasteringControls(std::span<const std::uint8_t> hostRom, bool stereoAdjust) : stereo(stereoAdjust) {
-        const auto copy = [hostRom](unsigned address, auto& data) {
-            std::copy_n(hostRom.begin() + address - 0x20000, data.size(), data.begin());
-        };
-        copy(stereo ? 0x0a3ca8 : 0x0aaab2, descriptors);
-        copy(levelTableBase, gainTables);
+    explicit MasteringCurves(std::span<const std::uint8_t> hostRom) {
+        std::copy_n(hostRom.begin() + levelTableBase - 0x20000, gainTables.size(), gainTables.begin());
         for (unsigned index = 0; index < sine.size(); ++index) {
             const auto word = [&](unsigned address) {
                 const auto offset = address - 0x20000 + 2 * index;
@@ -26,6 +20,63 @@ public:
             sine[index] = word(0x0a6c7c);
             cosine[index] = word(0x0a6c6a);
         }
+    }
+
+    unsigned table(unsigned address) const noexcept { return gainTables[address - levelTableBase]; }
+
+    // The front panel coarse and fine positions share the three-stage ROM gain curve.
+    std::array<unsigned, 3> level(unsigned position) const noexcept {
+        if (position == 0) return {0, 0, 0};
+        if (position < 25) return {0, 0, table(0x0a4082 + position - 1) >> 2};
+        if (position < 49) return {0, 0, table(0x0a4082 + position - 25)};
+        if (position < 73) return {0, 0, table(0x0a4082 + position - 49) << 2};
+        if (position < 97) return {0, 0, table(0x0a4082 + position - 73) << 4};
+        if (position < 121) return {0, 0, table(0x0a4082 + position - 97) << 6};
+        if (position < 145) return {0, 0, table(0x0a403a + position - 121) << 8};
+        if (position < 169) return {table(0x0a406a + position - 145) << 8, 0, 0x8000};
+        if (position < 173) return {0x8000, 0, 0x8000};
+        if (position < 187) return {0x8000, 0, table(0x0a4052 + position - 173) << 8};
+        if (position < 197) return {table(0x0a4060 + position - 187) << 8, 0, 0xff00};
+        return {0xff00, table(0x0a409a + position - 197) << 8, 0xff00};
+    }
+
+    int interpolateSine(unsigned position, unsigned range) const noexcept {
+        return interpolate(position, range, sine);
+    }
+
+    int interpolateCosine(unsigned position, unsigned range) const noexcept {
+        return interpolate(position, range, cosine);
+    }
+
+    std::array<unsigned, 2> balance(unsigned position) const noexcept {
+        if (position >= 127 && position <= 129) return {0x10000, 0x10000};
+        const auto gain = [](int coefficient) { return static_cast<unsigned>(45 * coefficient / 32); };
+        return {gain(interpolateSine(position + 1, 256)), gain(interpolateCosine(position + 1, 256))};
+    }
+
+private:
+    static constexpr unsigned levelTableBase = 0x0a403a;
+    std::array<std::uint8_t, 0x0a40d6 - levelTableBase> gainTables{};
+    std::array<std::uint16_t, 9> sine{}, cosine{};
+
+    int interpolate(unsigned position, unsigned range, const std::array<std::uint16_t, 9>& curve) const noexcept {
+        if (position == range) return curve.back();
+        const auto width = range / 8;
+        const auto segment = position / width;
+        const int from = curve[segment], to = curve[segment + 1];
+        return from + (to - from) * static_cast<int>(position % width) / static_cast<int>(width);
+    }
+};
+
+class MasteringControls {
+public:
+    using Words = std::array<std::uint16_t, 21>;
+
+    MasteringControls(std::span<const std::uint8_t> hostRom, bool stereoAdjust) : stereo(stereoAdjust), curves(hostRom) {
+        const auto copy = [hostRom](unsigned address, auto& data) {
+            std::copy_n(hostRom.begin() + address - 0x20000, data.size(), data.begin());
+        };
+        copy(stereo ? 0x0a3ca8 : 0x0aaab2, descriptors);
     }
 
     template <class Append>
@@ -109,7 +160,6 @@ private:
         Level, FineLevel, Eq, Spatial, Crossover, Rotation, Balance, Delay, StereoFlip, Offset, ByteGain, Pons
     };
     using enum Control;
-    static constexpr unsigned levelTableBase = 0x0a403a;
     static constexpr std::array<unsigned, 21> stereoDescriptors{
         0x00, 0x1c, 0x20, 0x2a, 0x34, 0x3e, 0x48, 0x52, 0x64, 0x76, 0x88,
         0x92, 0xa4, 0xb6, 0xc4, 0xd2, 0xe0, 0xe4, 0xe8, 0xf2, 0xfc};
@@ -128,8 +178,7 @@ private:
         220, 31, 49, 49, 49, 49, 49, 63, 63, 127, 255, 3, 255, 1, 30, 4, 255};
     bool stereo;
     std::array<std::uint8_t, 0x0a3dae - 0x0a3ca8> descriptors{};
-    std::array<std::uint8_t, 0x0a40d6 - levelTableBase> gainTables{};
-    std::array<std::uint16_t, 9> sine{}, cosine{};
+    MasteringCurves curves;
     std::array<unsigned, 3> levelGains{};
 
     static unsigned clamped(std::uint16_t value, int limit) noexcept {
@@ -138,7 +187,6 @@ private:
     static std::uint8_t low(unsigned value) noexcept { return static_cast<std::uint8_t>(value); }
     std::uint8_t byte(unsigned index) const noexcept { return descriptors[index]; }
     unsigned word(unsigned index) const noexcept { return unsigned{byte(index)} * 256 + byte(index + 1); }
-    unsigned table(unsigned address) const noexcept { return gainTables[address - levelTableBase]; }
 
     template <class Append>
     static void send(Append& append, unsigned processor, std::uint8_t opcode, unsigned first,
@@ -159,26 +207,10 @@ private:
                    append, value < 0 ? 0x20 : 0);
     }
 
-    // The front panel coarse and fine positions share the three-stage ROM gain curve.
-    std::array<unsigned, 3> level(unsigned position) const noexcept {
-        if (position == 0) return {0, 0, 0};
-        if (position < 25) return {0, 0, table(0x0a4082 + position - 1) >> 2};
-        if (position < 49) return {0, 0, table(0x0a4082 + position - 25)};
-        if (position < 73) return {0, 0, table(0x0a4082 + position - 49) << 2};
-        if (position < 97) return {0, 0, table(0x0a4082 + position - 73) << 4};
-        if (position < 121) return {0, 0, table(0x0a4082 + position - 97) << 6};
-        if (position < 145) return {0, 0, table(0x0a403a + position - 121) << 8};
-        if (position < 169) return {table(0x0a406a + position - 145) << 8, 0, 0x8000};
-        if (position < 173) return {0x8000, 0, 0x8000};
-        if (position < 187) return {0x8000, 0, table(0x0a4052 + position - 173) << 8};
-        if (position < 197) return {table(0x0a4060 + position - 187) << 8, 0, 0xff00};
-        return {0xff00, table(0x0a409a + position - 197) << 8, 0xff00};
-    }
-
     template <class Append>
     void appendLevel(const Words& values, bool setup, Append& append) {
         const int effective = static_cast<int>(clamped(values[0], 220) + clamped(values[1], 31)) - 16;
-        const auto gains = level(static_cast<unsigned>(std::clamp(effective, 0, 220)));
+        const auto gains = curves.level(static_cast<unsigned>(std::clamp(effective, 0, 220)));
         for (unsigned channel = 0; channel < 2; ++channel) {
             const unsigned row = 4 + 12 * channel;
             const auto emitGain = [&](unsigned stage) {
@@ -197,15 +229,15 @@ private:
     int eqGain(unsigned value) const noexcept {
         if (value == 0) return -0xff00;
         if (value == 25) return 0;
-        if (value < 13) return -static_cast<int>(table(0x0a40ca + 12 - value) << 8);
-        if (value < 25) return -static_cast<int>(table(0x0a40be + 24 - value) << 8);
-        return static_cast<int>(table(0x0a40a5 + value / 2) << 8);
+        if (value < 13) return -static_cast<int>(curves.table(0x0a40ca + 12 - value) << 8);
+        if (value < 25) return -static_cast<int>(curves.table(0x0a40be + 24 - value) << 8);
+        return static_cast<int>(curves.table(0x0a40a5 + value / 2) << 8);
     }
 
     int spatialGain(unsigned value) const noexcept {
         if (value == 25) return 0;
-        if (value < 25) return static_cast<int>(table(0x0a40b2 + (24 - std::max(1u, value)) / 2) << 8);
-        return -static_cast<int>(table(0x0a40b2 + (value - 26) / 2) << 8);
+        if (value < 25) return static_cast<int>(curves.table(0x0a40b2 + (24 - std::max(1u, value)) / 2) << 8);
+        return -static_cast<int>(curves.table(0x0a40b2 + (value - 26) / 2) << 8);
     }
 
     template <class Append>
@@ -224,14 +256,6 @@ private:
         }
     }
 
-    int interpolate(unsigned position, unsigned range, const std::array<std::uint16_t, 9>& curve) const noexcept {
-        if (position == range) return curve.back();
-        const auto width = range / 8;
-        const auto segment = position / width;
-        const int from = curve[segment], to = curve[segment + 1];
-        return from + (to - from) * static_cast<int>(position % width) / static_cast<int>(width);
-    }
-
     template <class Append>
     void appendRotation(unsigned row, unsigned value, bool setup, Append& append) const {
         const auto angle = static_cast<int>(value) - 64;
@@ -239,9 +263,9 @@ private:
         unsigned center = 0x10000;
         if (angle < -1 || angle > 1) {
             const auto position = static_cast<unsigned>(angle < 0 ? -angle : angle) - 1;
-            const int magnitude = interpolate(position, 128, sine);
+            const int magnitude = curves.interpolateSine(position, 128);
             cross = angle < 0 ? magnitude : -magnitude;
-            center = static_cast<unsigned>(interpolate(position, 128, cosine));
+            center = static_cast<unsigned>(curves.interpolateCosine(position, 128));
         }
         appendSignedGain(row + 2, cross, setup, append);
         appendGain(row + 6, center, setup ? 0x0a : 0x09, append);
@@ -252,9 +276,7 @@ private:
     template <class Append>
     void appendBalance(unsigned row, unsigned value, bool setup, Append& append) const {
         const auto command = setup ? 0x0c : 0x0b;
-        const bool centered = value >= 127 && value <= 129;
-        const auto left = centered ? 0x10000u : static_cast<unsigned>(45 * interpolate(value + 1, 256, sine) / 32);
-        const auto right = centered ? 0x10000u : static_cast<unsigned>(45 * interpolate(value + 1, 256, cosine) / 32);
+        const auto [left, right] = curves.balance(value);
         for (unsigned index = 0; index < byte(row); ++index) {
             const auto lane = row + 2 + 8 * index;
             appendGain(lane, left, command, append);

@@ -1,8 +1,8 @@
 # verb86 by NK Stuff
 
-The macOS AU and the macOS/Windows VST3 use the full 480L 4.10 factory bank, LARC scales, controller, HSP and JUCE editor. The verified 1.13.0 source catalog contains 144 programs across 16 banks and 18 algorithms. The working bank exposes 143 presets. Stereo Adjust 9.2 is hidden in the LARC picker and the AU factory list. Its published Program coordinate 139 reads `Unavailable` in indexed host menus. All other slots retain their original numbers and positions. External firmware is selected in the editor. Audio is stereo at 48 kHz, with one sample of pipeline latency.
+The macOS AU and the macOS/Windows VST3 use the full 480L 4.10 factory bank, LARC scales, controller, HSP and JUCE editor. The source catalog contains 146 programs across 16 banks and 20 algorithms. The working bank exposes 145 presets, including 9.7 Stereo Parametric EQ and 9.9 Mono Parametric EQ. Stereo Adjust 9.2 is hidden in the LARC picker and the AU factory list. Its published Program coordinate 139 reads `Unavailable` in indexed host menus. 9.7 and 9.9 are appended at Program coordinates 144 and 145. Existing preset numbers and Program indices are preserved. External firmware is selected in the editor. Audio is stereo at 48 kHz, with one sample of pipeline latency.
 
-The source of the bank and the render loop is in `native/factory_bank.hpp` and `native/factory_playback.hpp`. The two plugin backends connect the same `native/larc_editor.cpp` to their host. VST3 exports the native IDs 0–244, including Program at ID 1. IDs 245 and 246 expose the editor’s Kill Dry and button action to host automation. JUCE provides the VST3 bypass and the standard factory program list. The set of VST3 host parameter IDs is fixed. The LARC panel shows the pages and active faders for the selected program.
+The source of the bank and the render loop is in `native/factory_bank.hpp` and `native/factory_playback.hpp`. The two plugin backends connect the same `native/larc_editor.cpp` to their host. VST3 exports the native IDs 0–244 and 248–281, including Program at ID 1. IDs 245–247 expose Kill Dry, LARC Action and Global Dry/Wet. JUCE provides the VST3 bypass and the standard factory program list. The LARC panel shows the pages and active faders for the selected program.
 
 ## Machines and outputs
 
@@ -16,7 +16,16 @@ The internal hosts accept `--dual-machines` to check the routed audio and sessio
 
 The audited full AU preparation directory contains generated factory includes, `catalog.json`, `bank-menu.json`, `larc-pages.json` and `builtin-au-audit.json`. Its bundle’s `Contents/Resources` holds the matching runtime cache. The user supplies the four ROM chips or the complete V4.10 archive at runtime. Generated tables, prepared caches and test evidence stay local.
 
-To build the universal AU on a Mac with a local JUCE 8.0.14 checkout, set the paths and run the following from the source worktree.
+Generate and audit the catalog on a Mac with a local JUCE 8.0.14 checkout. Use the previous product build to compare the PCM for existing presets. The EQ verification uses the original 68008 and matching local V4.10 captures. [Control and measurement details](../docs/V410-EQ.md)
+
+```sh
+python3 -B -m tools.build_factory_reverbs --out "$FACTORY" --juce-source "$JUCE" \
+  --builtin-ids 03 25 69 6a 6b 78 89 04 05 13 12 0b 0f 82 32 70
+python3 -B -m tools.verify_builtin_au --out "$FACTORY" --previous "$PREVIOUS_FACTORY" \
+  --previous-verb86 "$PREVIOUS_VERB86_BINARY" "$PREVIOUS_AU_HOST"
+```
+
+Build and verify the universal AU from the source worktree.
 
 ```sh
 python3 tools/build_verb86.py --reference "$FACTORY" --stage "$AOT" --juce "$JUCE" --out "$OUT"

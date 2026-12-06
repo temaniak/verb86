@@ -51,6 +51,10 @@ def compare(host, vst, au_report, au_host, rom, out, slots, arch, jobs):
         "11.1": (57, 128, 128 / 255), "13.1": (75, 128, 128 / 255),
         "15.1": (86, 1033, 1033 / 12499), "9.2": (209, 176, 176 / 220),
     }
+    for program in chosen:
+        gain_id = program.get("eq_gain_id")
+        if gain_id is not None:
+            live_edits[program["slot"]] = (gain_id, 48, 1.0)
     if "9.2" in baseline.get("reserved_programs", {}).values():
         live_edits["9.4"] = live_edits.pop("9.2")
     with tempfile.TemporaryDirectory(prefix="verb86-vst3-ab-") as name:
@@ -82,7 +86,7 @@ def compare(host, vst, au_report, au_host, rom, out, slots, arch, jobs):
                     au_pcm = folder / "au.pcm"
                     # The native-controller tests compare these single-fader
                     # transactions directly to ROM. Compare plugin formats here.
-                    native_live = p["algorithm"] in {0x02, 0x03, 0x05, 0x06, 0x25, 0x67, 0x68}
+                    native_live = p["algorithm"] in {0x02, 0x03, 0x05, 0x06, 0x25, 0x32, 0x67, 0x68, 0x70}
                     live_au = candidate_au if native_live else reference
                     subprocess.run([*launch, au_host, "--factory-plan", live_au, fixture, plan, au_pcm,
                                     folder / "times.csv", str(BLOCK)], env=env, check=True, capture_output=True)

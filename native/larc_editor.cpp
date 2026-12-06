@@ -824,6 +824,9 @@ private:
             context.masteringFine = state.words[levels.fine];
         }
 #endif
+#ifdef LEX480_PARAMETRIC_EQ
+        larc::populateEqContext(context, layout->algorithm, [&](unsigned id) { return state.words[id]; });
+#endif
         const auto& faders = layout->pages[page];
         for (int i = 0; i < static_cast<int>(faders.size()); ++i) {
             const auto id = faders[i].id;

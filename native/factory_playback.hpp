@@ -28,7 +28,7 @@ struct ProgramState {
     Lex480Controller* engine = nullptr;
     bool first = true;
     std::uint64_t token = 0;
-    std::array<unsigned, parameters.size()> applied{};
+    std::array<unsigned, larc::controls.size()> applied{};
 };
 struct ScheduledEdit {
     unsigned offset, parameter, value, machine;
@@ -71,7 +71,7 @@ struct Playback {
     std::array<std::int32_t, 2> cascadeAuxDelay{};
     std::array<ScheduledEdit, maxScheduled> scheduled;
     unsigned scheduledCount = 0;
-    std::array<std::array<std::atomic<std::uint64_t>, parameters.size()>, 2> values{};
+    std::array<std::array<std::atomic<std::uint64_t>, larc::controls.size()>, 2> values{};
     std::atomic<std::uint64_t> legacySelection{0};
     std::atomic<Routing> routing{};
 #ifdef LEX480_FACTORY_REVERBS
@@ -233,7 +233,7 @@ struct Playback {
 #endif
 
     bool hasFader(unsigned machine, unsigned id) const noexcept {
-        if (id >= parameters.size()) return false;
+        if (!larc::isControl(id)) return false;
 #ifdef LEX480_FACTORY_REVERBS
         if (id != program) return factory::Bank::hasFader(larc::controls[id], machine, bank.desired(machine));
 #else
@@ -241,7 +241,7 @@ struct Playback {
 #endif
         return true;
     }
-    bool hasFader(unsigned id) const noexcept { return id < parameters.size() && hasFader(machineFor(id), id); }
+    bool hasFader(unsigned id) const noexcept { return larc::isControl(id) && hasFader(machineFor(id), id); }
 
     unsigned listParameters(std::array<std::uint32_t, parameters.size() + 1>& visible) const {
         auto end = std::copy_if(parameters.begin(), parameters.end(), visible.begin(),
@@ -320,12 +320,15 @@ larc::DisplayContext machineDisplayContext(const Unit& unit, unsigned machine) n
     }
 #endif
 #ifdef LEX480_MASTERING_LEVELS
-    const auto masteringToken = desired;
-    const auto levels = larc::masteringLevel(factory::presets[factory::Bank::index(machine, masteringToken)].family);
+    const auto masteringFamily = factory::presets[factory::Bank::index(machine, desired)].family;
+    const auto levels = larc::masteringLevel(masteringFamily);
     if (levels.coarse != larc::invalid) {
         context.masteringCoarse = word(levels.coarse);
         context.masteringFine = word(levels.fine);
     }
+#ifdef LEX480_PARAMETRIC_EQ
+    larc::populateEqContext(context, masteringFamily, word);
+#endif
 #endif
     return context;
 }
@@ -413,7 +416,7 @@ void adoptPrograms(Unit& unit) noexcept {
 }
 #endif
 
-using Settings = std::array<unsigned, parameters.size()>;
+using Settings = std::array<unsigned, larc::controls.size()>;
 
 template<typename Unit>
 bool renderMachine(Unit& unit, unsigned machine, Configuration mode, const Settings& settings,

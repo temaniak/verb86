@@ -69,12 +69,11 @@ int auditDualMachines(const char* binary) {
             check(unit.getProperty(kAudioUnitProperty_ClassInfo, &saved, &size), "Save both machines");
             if (previousState) {
                 const auto data = static_cast<CFDataRef>(CFDictionaryGetValue(saved, CFSTR(kAUPresetDataKey)));
-                requireDual(data && CFDataGetLength(data) >= 8, "Missing session payload");
-                const auto length = CFDataGetLength(data) - sizeof(UInt32);
-                auto old = CFDataCreateMutable(nullptr, length);
-                const UInt32 version = 0x56423832;
-                CFDataAppendBytes(old, reinterpret_cast<const UInt8*>(&version), sizeof(version));
-                CFDataAppendBytes(old, CFDataGetBytePtr(data) + sizeof(version), length - sizeof(version));
+                requireDual(data, "Missing session payload");
+                const auto payload = verb86V2Fixture({CFDataGetBytePtr(data),
+                    static_cast<std::size_t>(CFDataGetLength(data))});
+                requireDual(!payload.empty(), "Unexpected session layout");
+                const auto old = CFDataCreate(nullptr, payload.data(), static_cast<CFIndex>(payload.size()));
                 auto copy = CFDictionaryCreateMutableCopy(nullptr, 0, saved);
                 CFDictionarySetValue(copy, CFSTR(kAUPresetDataKey), old);
                 CFRelease(old);

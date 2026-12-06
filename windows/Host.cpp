@@ -1,4 +1,5 @@
 #include "../native/machine_routing.hpp"
+#include "../tools/verb86_session_fixture.hpp"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <algorithm>
 #include <chrono>
@@ -139,11 +140,11 @@ juce::MemoryBlock withRouting(const juce::MemoryBlock& original, lex480::Routing
             "Missing verb86 component state");
     auto* bytes = static_cast<std::uint8_t*>(payload.getData());
     const auto version = juce::ByteOrder::littleEndianInt(bytes);
-    require(version == 0x56423832 || version == 0x56423833, "Unexpected verb86 component state version");
+    require(version == 0x56423832 || version == 0x56423833 || version == 0x56423834,
+            "Unexpected verb86 component state version");
     std::memcpy(bytes + sizeof(std::uint32_t), &route, sizeof(route));
-    if (previousState && version == 0x56423833) {
-        // JUCE stores its bypass data after the verb86 session. Remove Wet
-        // from the session and leave the wrapper bytes in place.
+    if (previousState && version != 0x56423832) {
+        // JUCE stores its bypass data after the verb86 session.
         constexpr std::string_view magic = "JUCEPrivateData";
         const auto trailer = magic.size() + 2 * sizeof(std::uint64_t);
         const auto length = payload.getSize();
@@ -152,9 +153,12 @@ juce::MemoryBlock withRouting(const juce::MemoryBlock& original, lex480::Routing
                 "Missing JUCE state trailer");
         const auto privateSize = juce::ByteOrder::littleEndianInt64(bytes + length - magic.size() - sizeof(std::uint64_t));
         require(privateSize <= length - trailer - 28, "Invalid JUCE state trailer");
-        const std::uint32_t previous = 0x56423832;
-        std::memcpy(bytes, &previous, sizeof(previous));
-        payload.removeSection(length - trailer - privateSize - sizeof(previous), sizeof(previous));
+        const auto size = length - trailer - privateSize;
+        const auto old = verb86V2Fixture({bytes, size});
+        require(!old.empty(), "Unexpected session layout");
+        juce::MemoryBlock previous(old.data(), old.size());
+        previous.append(bytes + size, length - size);
+        payload.swapWith(previous);
     }
     component->deleteAllChildElements();
     component->addTextElement(payload.toBase64Encoding());

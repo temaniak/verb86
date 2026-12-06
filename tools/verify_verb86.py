@@ -82,7 +82,9 @@ def compare(reference, candidate, rom, out, jobs, prime_prepared=None, frequency
     host = compile_host(reference, out)
     def contract(image):
         return subprocess.check_output([host, "--factory-contract", image], text=True)
-    ref_menu = contract(ref_bin)
+    # Earlier probe bundles predate the global mix parameter.
+    ref_menu = "\n".join(row for row in contract(ref_bin).splitlines()
+                         if not row.startswith("parameter\t") or row.split("\t")[2] != "247")
     candidate_menu = contract(binary)
     menus = [s for s in ref_menu.splitlines() if not s.startswith("parameter\t")]
     wanted = [f"Program {len(catalog)}, FactoryPresets {len(catalog)}",
@@ -154,6 +156,7 @@ def compare(reference, candidate, rom, out, jobs, prime_prepared=None, frequency
                 match = original == result
                 return dict(slot=p["slot"], name=p["name"], algorithm=p["algorithm"], factory_number=p["number"],
                             program=i, frames=len(samples)//2, factory_parameter_ids=sorted(p["parameter_ids"].values()),
+                            eq_gain_id=p["parameter_ids"].get("5") if p["algorithm"] in (0x32, 0x70) else None,
                             host_routes=routes, reference_sha256=digest(original), candidate_sha256=digest(result),
                             byte_identical=match, nonzero_samples=int(np.count_nonzero(samples)),
                             passed=match and len(samples) == 2*len(signal) and bool(samples.any()))

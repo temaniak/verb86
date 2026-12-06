@@ -91,6 +91,17 @@ inline std::span<const char* const> faderNames(unsigned algorithm) noexcept {
         "Right Treble", "Bass Crossover", "Independent Treble Crossover", "Stereo Rotation", "Stereo Balance",
         "Flip and Swap", "Dither", "Noise Shaping", "Shuffler", "Shelf"
     };
+    static constexpr const char* stereoEq[]{
+        "Filter 1 Left Frequency", "Filter 2 Left Frequency", "Filter 1 Right Frequency", "Filter 2 Right Frequency",
+        "Filter 1 Left Q", "Filter 1 Left Gain", "Filter 2 Left Q", "Filter 2 Left Gain",
+        "Filter 1 Right Q", "Filter 1 Right Gain", "Filter 2 Right Q", "Filter 2 Right Gain",
+        "Stereo Level", "Fine Level", "Stereo Balance", "Left Fine Frequency", "Right Fine Frequency", "Stereo Link"
+    };
+    static constexpr const char* monoEq[]{
+        "Low Frequency", "High-Mid Frequency", "Low-Mid Frequency", "High Frequency",
+        "Low Q", "Low Gain", "High-Mid Q", "High-Mid Gain", "Low-Mid Q", "Low-Mid Gain", "High Q", "High Gain",
+        "Output Level", "Fine Level", nullptr, "Low Fine Frequency", "Low-Mid Fine Frequency"
+    };
     static constexpr const char* binaural[]{
         "Dry Level", "Reverb Level", "Early Reflection Level",
         "Echo 1 Delay", "Echo 1 Level Left to Left", "Echo 2 Delay", "Echo 2 Level Right to Right",
@@ -109,11 +120,13 @@ inline std::span<const char* const> faderNames(unsigned algorithm) noexcept {
     case 0x12: return pitch;
     case 0x13: return panorama;
     case 0x25: return prime;
+    case 0x32: return stereoEq;
     case 0x67: return randomHall;
     case 0x68: return ambience;
     case 0x69: return compressor;
     case 0x6a: return distression;
     case 0x6b: return frequencyDynamics;
+    case 0x70: return monoEq;
     case 0x78: return pinkNoise;
     case 0x82: return pons;
     case 0x89: return binaural;

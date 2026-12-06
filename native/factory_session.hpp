@@ -7,29 +7,45 @@
 
 namespace lex480::playback {
 
-struct Session {
-    static constexpr std::uint32_t format = 0x56423833;
-    static constexpr std::uint32_t previousFormat = 0x56423832;
+template<std::size_t Count>
+struct SessionData {
+    static constexpr std::uint32_t format = Count == larc::legacyControlCount ? 0x56423833 : 0x56423834;
     std::uint32_t version = format;
     Routing route;
     std::uint32_t legacySelection = 0;
     std::array<std::uint32_t, 2> positions{};
     std::uint32_t dryFlags = 0;
-    std::array<std::array<std::uint32_t, parameters.size()>, 2> words{};
+    std::array<std::array<std::uint32_t, Count>, 2> words{};
     std::uint32_t wetMix = larc::fullWet;
 };
+
+using Session = SessionData<larc::controls.size()>;
+using LegacySession = SessionData<larc::legacyControlCount>;
 static_assert(std::has_unique_object_representations_v<Session>);
+static_assert(std::has_unique_object_representations_v<LegacySession>);
 
 inline bool decodeSession(Session& state, const void* bytes, std::size_t size) noexcept {
-    constexpr auto previousSize = offsetof(Session, wetMix);
-    if (!bytes || (size != sizeof(state) && size != previousSize)) return false;
-    std::memcpy(&state, bytes, size);
-    if (size == previousSize) {
-        if (state.version != Session::previousFormat) return false;
-        state.version = Session::format;
-        state.wetMix = larc::fullWet;
+    if (!bytes) return false;
+    if (size == sizeof(Session)) {
+        std::memcpy(&state, bytes, size);
+        return state.version == Session::format;
     }
-    return state.version == Session::format;
+    const bool wetStored = size == sizeof(LegacySession);
+    if (!wetStored && size != offsetof(LegacySession, wetMix)) return false;
+    LegacySession old;
+    std::memcpy(&old, bytes, size);
+    if (old.version != (wetStored ? LegacySession::format : 0x56423832)) return false;
+    state.version = Session::format;
+    state.route = old.route;
+    state.legacySelection = old.legacySelection;
+    state.positions = old.positions;
+    state.dryFlags = old.dryFlags;
+    state.wetMix = old.wetMix;
+    for (unsigned m = 0; m < state.words.size(); ++m) {
+        state.words[m].fill(larc::invalid);
+        std::copy(old.words[m].begin(), old.words[m].end(), state.words[m].begin());
+    }
+    return true;
 }
 
 template<typename Unit>

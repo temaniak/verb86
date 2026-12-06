@@ -3,6 +3,7 @@
 #include "effects_controls.hpp"
 #include "hsp_api.hpp"
 #include "mastering_controls.hpp"
+#include "parametric_eq_controls.hpp"
 #include "pcode_cpu.hpp"
 #include "random_hall_controls.hpp"
 #include "rom_v410.hpp"
@@ -72,8 +73,8 @@ using Pages = std::array<std::array<std::uint8_t, pageBytes>, 2>;
 
 enum class ControlFamily : std::uint8_t {
     Prepared, LargeHall = 2, TwinDelays = 3, InOut = 4, Effects = 5, RoomPlate = 6, Doppler = 0x0b,
-    Pitch = 0x12, Panorama = 0x13, PrimeTime = 0x25, RandomHall = 0x67, Ambience = 0x68,
-    Compressor = 0x69, FrequencyDistression = 0x6a, FrequencyDynamics = 0x6b, PinkNoise = 0x78, Binaural = 0x89
+    Pitch = 0x12, Panorama = 0x13, PrimeTime = 0x25, StereoParametricEq = 0x32, RandomHall = 0x67, Ambience = 0x68,
+    Compressor = 0x69, FrequencyDistression = 0x6a, FrequencyDynamics = 0x6b, MonoParametricEq = 0x70, PinkNoise = 0x78, Binaural = 0x89
 };
 
 std::span<const std::uint8_t> factoryRecord(const rom::Images& images, unsigned program) {
@@ -434,6 +435,18 @@ private:
     void loadMastering(const rom::Images&, unsigned program);
     MasteringControls::Words masteringWords() const noexcept;
     bool editMastering();
+    void loadParametricEq(const rom::Images&);
+    void runEqStartupCommands();
+    bool editParametricEq();
+    bool applyEqCommands();
+    void appendEqGain(unsigned processor, std::uint8_t opcode, std::uint8_t address,
+                      std::uint8_t format, unsigned value);
+    void appendEqWait(unsigned processor);
+    void appendEqBand(unsigned band, bool startup);
+    void appendEqLevel(bool startup);
+    void appendEqBalance(bool startup);
+    unsigned eqWord(unsigned index, unsigned limit) const noexcept;
+    bool eqLinked() const noexcept { return masteringFamily == 0x32 && eqWord(17, 1) != 0; }
     void loadEffects(const rom::Images&);
     void appendEffects(unsigned parameter, bool startup);
     bool editEffects();
@@ -573,7 +586,7 @@ private:
     unsigned peakSubscribers = 0;
     struct Z80Command {
         enum class Action : std::uint8_t {
-            Mailbox, ResetHall, StartFreeze, WaitForFreezeFilter, FreezeGate, SlaveRam, PitchSync, PitchReadout
+            Mailbox, ResetHall, StartFreeze, WaitForFreezeFilter, FreezeGate, SlaveRam, PitchSync, PitchReadout, WaitForEqFade
         };
         unsigned processor;
         std::uint8_t opcode, firstByte, size;
@@ -635,6 +648,10 @@ private:
     PcodeCpu::Watch hostBusWatch = PcodeCpu::Watch::Off;
     unsigned masteringFamily = 0;
     std::optional<MasteringControls> masteringControls;
+    std::optional<ParametricEqCurves> parametricEqCurves;
+    std::optional<MasteringCurves> eqLevelCurves;
+    std::array<EqSettings, 4> eqSettings{};
+    std::array<unsigned, 3> eqLevelGains{};
     std::uint32_t nativeXreg = 0;
     unsigned faderWords = 0;
     unsigned pitchPctl = 0;
@@ -681,6 +698,9 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
             loadCompressor(*imported);
         else if (usesFrequencyDynamicsControl())
             loadFrequencyDynamics(*imported);
+        else if ((program == 87 && nativeFamily == ControlFamily::StereoParametricEq) ||
+                 (program == 89 && nativeFamily == ControlFamily::MonoParametricEq))
+            loadParametricEq(*imported);
         else if ((program == 83 && stock[1] == 0x82) ||
                  ((program == 82 || (program >= 84 && program <= 86)) && stock[1] == 0x0f))
             loadMastering(*imported, program);
@@ -1134,6 +1154,7 @@ bool Controller::hostBoundary() {
 #include "frequency_dynamics_control.inc"
 #include "prime_time_control.inc"
 #include "pitch_control.inc"
+#include "parametric_eq_control.inc"
 #include "doppler_control.inc"
 #include "ambience_control.inc"
 #include "random_hall_control.inc"
@@ -1166,6 +1187,7 @@ void Controller::advanceNativeEdit() {
         ++nextNativeCommand;
     }
     if (nativeFamily == ControlFamily::Pitch && applyPitchCommands()) return;
+    if (parametricEqCurves && applyEqCommands()) return;
     if (nextNativeCommand == nativeCommandCount) {
         nextNativeCommand = nativeCommandCount = 0;
         editing = false;
@@ -1304,6 +1326,10 @@ void Controller::pumpHost() {
         return;
     }
 #endif
+    if (parametricEqCurves && editing && nativeCommandCount) {
+        advanceNativeEdit();
+        return;
+    }
     const bool startEdit = !editing;
     if (startEdit) {
         current = editQueue[editHead];
@@ -1319,7 +1345,7 @@ void Controller::pumpHost() {
         }
         if (editTwinDelays() || editLargeHall() || editEffects() || editPrimeTime() || editAmbience() ||
             editRandomHall() || editSpatialControl() || editPitch() || editDoppler() || editMastering() ||
-            editCompressor() || editFrequencyDynamics()) return;
+            editParametricEq() || editCompressor() || editFrequencyDynamics()) return;
     }
     if (!legacyHost) {
         fail("No control path for native program", current.parameter);

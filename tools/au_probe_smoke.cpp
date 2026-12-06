@@ -1,6 +1,7 @@
 // Register only in this smoke-test process. No Audio Unit scan or device I/O.
 #include "controller_api.hpp"
 #include "preset_browser.hpp"
+#include "verb86_session_fixture.hpp"
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <algorithm>

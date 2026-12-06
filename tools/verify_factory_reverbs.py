@@ -31,15 +31,15 @@ def audio(n, hits):
     return a
 
 
-def host_run(out, directory, signal, commands, *, architecture=None, env=None, block=None):
+def host_run(out, directory, signal, commands, *, architecture=None, env=None, block=None, binary=None, host=None):
     directory.mkdir(exist_ok=True, parents=True)
     fixture = directory / "input.bin"
     fixture.write_bytes(struct.pack("<II", len(signal), 0) + signal.tobytes())
     plan = directory / "plan.txt"
     plan.write_text("".join(f"{frame} {command}\n" for frame, command in sorted(commands, key=lambda a: a[0])))
-    binary = out / "Lexicon480LProbe.component/Contents/MacOS/Lexicon480LProbe"
+    binary = binary or out / "Lexicon480LProbe.component/Contents/MacOS/Lexicon480LProbe"
     launcher = ["/usr/bin/arch", f"-{architecture}"] if architecture else []
-    args = [*launcher, out / "au-factory-host", "--factory-plan", binary, fixture, plan,
+    args = [*launcher, host or out / "au-factory-host", "--factory-plan", binary, fixture, plan,
             directory / "output.pcm", directory / "timing.csv"]
     if block is not None:
         args.append(str(block))
@@ -81,7 +81,7 @@ def independent(out, preset, signal, reference_dir, *, block=BLOCK, edit=None, a
     contents = out / "Lexicon480LProbe.component/Contents"
     lib = load_library(contents / "MacOS/Lexicon480LProbe")
     profiles = {0x0b: "doppler-experimental-proms.bin",
-                0x0f: "mastering-experimental-proms.bin", 0x82: "mastering-experimental-proms.bin"}
+                **dict.fromkeys((0x0f, 0x32, 0x70, 0x82), "mastering-experimental-proms.bin")}
     profile = profiles.get(preset["algorithm"], "experimental-proms.bin")
     raw = (contents / "Resources" / profile).read_bytes()
     words = ct.c_uint16 * 1024

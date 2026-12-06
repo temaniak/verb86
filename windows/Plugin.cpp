@@ -5,7 +5,8 @@
 
 namespace {
 namespace fw = lex480::playback;
-constexpr unsigned killID = larc::controls.size(), actionID = killID + 1;
+constexpr unsigned killID = larc::killDryID, actionID = larc::actionID;
+constexpr unsigned lastParameter = std::max<unsigned>(larc::controls.size() - 1, larc::globalMix);
 constexpr int legacyStateVersion = 0x56423831;
 class Processor;
 
@@ -56,7 +57,7 @@ public:
                                                  .withOutput("Aux", juce::AudioChannelSet::stereo(), false)) {
         // VST3 ParamID equals the numeric AU ID. Bypass and the host's program-list
         // parameter are appended by JUCE after the native controls and LARC actions.
-        for (unsigned id = 0; id <= larc::globalMix; ++id) addParameter(new Parameter(*this, id));
+        for (unsigned id = 0; id <= lastParameter; ++id) addParameter(new Parameter(*this, id));
         setLatencySamples(1);
     }
     ~Processor() override { releaseResources(); cancelPendingUpdate(); }
@@ -171,12 +172,12 @@ public:
                 triggerAsyncUpdate();
                 return;
             }
-            if (version != legacyStateVersion || static_cast<size_t>(bytes) != 17 + 4*larc::controls.size()) return;
+            if (version != legacyStateVersion || static_cast<size_t>(bytes) != 17 + 4*larc::legacyControlCount) return;
             state.legacySelection = static_cast<std::uint32_t>(stream.readInt());
             for (auto& position : state.positions) position = static_cast<std::uint32_t>(stream.readInt());
             state.dryFlags = stream.readBool();
             for (auto& machine : state.words) machine.fill(larc::invalid);
-            for (unsigned id = 0; id < larc::controls.size(); ++id) {
+            for (unsigned id = 0; id < larc::legacyControlCount; ++id) {
                 const auto word = static_cast<std::uint32_t>(stream.readInt());
                 if (id == larc::program) continue;
                 const auto& c = larc::controls[id];
@@ -212,12 +213,12 @@ private:
     unsigned last(unsigned id) const {
         if (id == larc::program) return static_cast<unsigned>(factory::presets.size() - 1);
         if (id == larc::globalMix) return larc::fullWet;
-        if (id >= killID) return 1;
+        if (!larc::isControl(id)) return 1;
         const auto& c = larc::controls[id];
         return c.last + (c.factoryOnlyLabel != nullptr);
     }
     unsigned position(unsigned id, unsigned w) const {
-        if (id < killID && w == larc::controls[id].factoryOnlyWord) return larc::controls[id].last + 1;
+        if (larc::isControl(id) && w == larc::controls[id].factoryOnlyWord) return larc::controls[id].last + 1;
         return w;
     }
     float normalized(unsigned id, unsigned w) const {
@@ -226,7 +227,7 @@ private:
     }
     unsigned raw(unsigned id, float v) const {
         const unsigned p = juce::roundToInt(std::clamp(v, 0.0f, 1.0f) * last(id));
-        if (id != larc::program && id < killID && p > larc::controls[id].last) return larc::controls[id].factoryOnlyWord;
+        if (id != larc::program && larc::isControl(id) && p > larc::controls[id].last) return larc::controls[id].factoryOnlyWord;
         return p;
     }
     void setNormalized(unsigned id, float value) {
@@ -328,7 +329,7 @@ float Parameter::getValue() const {
 void Parameter::setValue(float v) { processor.setNormalized(id, v); }
 float Parameter::getDefaultValue() const {
     if (id == larc::globalMix) return 1.0f;
-    if (id >= killID || id == larc::program) return 0;
+    if (!larc::isControl(id) || id == larc::program) return 0;
     return processor.normalized(id, processor.unit.factoryWord(id, processor.unit.tokenFor(id)));
 }
 int Parameter::getNumSteps() const { return static_cast<int>(processor.last(id) + 1); }
@@ -337,7 +338,7 @@ juce::String Parameter::getText(float v, int length) const {
     juce::String text;
     if (id == larc::program) text = processor.getProgramName(word);
     else if (id == larc::globalMix) text = juce::String(word) + "%";
-    else if (id >= killID) text = word ? "On" : "Off";
+    else if (!larc::isControl(id)) text = word ? "On" : "Off";
     else {
         char buffer[32];
         text = juce::String::fromUTF8(larc::label(id, word, fw::displayContext(processor.unit), buffer));
@@ -352,7 +353,7 @@ float Parameter::getValueForText(const juce::String& text) const {
     } else if (id == larc::globalMix) {
         const auto percent = larc::wetMixFromText(text.toRawUTF8());
         if (percent != larc::invalid) return processor.normalized(id, percent);
-    } else if (id >= killID) {
+    } else if (!larc::isControl(id)) {
         if (text.equalsIgnoreCase("On")) return 1;
         if (text.equalsIgnoreCase("Off")) return 0;
     } else {

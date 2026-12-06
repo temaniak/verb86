@@ -42,10 +42,13 @@ MASTERING_CAPTURES = ROOT / "analysis/local/followup-v410/prom/mastering-sources
 Z80_ROM_RANGES = ((0, 0x27), (0x29, 0x2a), (0x2c, 0x39), (0x3b, 0xb00))
 BUILTINS = {0x03: "6.2", 0x25: "15.1", 0x69: "10.1", 0x6a: "14.9", 0x6b: "16.1",
             0x78: "17.9", 0x89: "17.0", 0x04: None, 0x05: "5.1", 0x13: "9.0", 0x12: "8.3", 0x0b: "8.8"}
-MASTERING_PREVIEW = {0x0f: "9.2", 0x82: "9.3"}
+PARAMETRIC_EQ = {0x32: "9.7", 0x70: "9.9"}
+MASTERING_PREVIEW = {0x0f: "9.2", 0x82: "9.3", **PARAMETRIC_EQ}
+EQ_CAPTURE = ROOT / "analysis/local/verb86-eq-host-investigation"
 ALGORITHM_NAMES = {
     0x02: "Hall", 0x03: "Twin Delays", 0x04: "In / Out", 0x05: "Effects", 0x06: "Room / Plate",
     0x0b: "Doppler", 0x0f: "Stereo Adjust", 0x12: "Pitch Effects", 0x13: "Panorama", 0x25: "Prime Time III",
+    0x32: "Stereo Parametric EQ", 0x70: "Mono Parametric EQ",
     0x67: "Random Hall", 0x68: "Ambience", 0x69: "Compressor", 0x6a: "Frequency Distression",
     0x6b: "Frequency Dynamics", 0x78: "Pink Noise", 0x82: "PONS Adjust", 0x89: "Binaural Simulator",
 }
@@ -365,6 +368,7 @@ def build(out, additional=None, juce_source=None, arm64_profile=None, builtin_id
     if len(set(builtin_ids)) != len(builtin_ids) or any(alg not in families for alg in builtin_ids):
         raise ValueError("Choose distinct supported built-in algorithm IDs")
     mastering = any(alg in MASTERING_PREVIEW for alg in builtin_ids)
+    source.update({slot: EQ_CAPTURE / "dma-input" / slot for alg, slot in PARAMETRIC_EQ.items() if alg in builtin_ids})
     if 0x0f in builtin_ids:
         source.update({slot: Path(path) for slot, path in json.loads(MASTERING_CAPTURES.read_text()).items()})
     if 0x6a in builtin_ids:
@@ -378,7 +382,8 @@ def build(out, additional=None, juce_source=None, arm64_profile=None, builtin_id
     # Keep every existing Program coordinate, then append the new ROM slots
     # in release order. The bank browser still uses physical ROM slot order.
     builtin_slots = [p["slot"] for alg in builtin_ids for p in catalog["programs"]
-                     if p["algorithm"] == alg and p["slot"] != "6.2"]
+                     if p["algorithm"] == alg and p["slot"] != "6.2"
+                     and (alg not in PARAMETRIC_EQ or p["slot"] == PARAMETRIC_EQ[alg])]
     streamed = set(builtin_slots)
     slots = ["1.1", "6.2", *(p["slot"] for p in catalog["programs"] if p["algorithm"] == 2 and p["slot"] != "1.1"),
              *additional, *builtin_slots]
@@ -504,7 +509,7 @@ def build(out, additional=None, juce_source=None, arm64_profile=None, builtin_id
             raise ValueError("Doppler PROM profile or its baseline differs from the verified tables")
         (bundle_resources / "doppler-experimental-proms.bin").write_bytes(tables)
     ids = generate(STAGE / "larc-v410/maps", out / "larc-scales.inc", reverb_maps=maps,
-                   size_map=STAGE / "hall-size-cycle-v410/maps/hall-dependent.tsv", other_maps=other_maps)
+                   size_map=STAGE / "hall-size-cycle-v410/maps/hall-dependent.tsv", other_maps=other_maps, eq_fields=EQ_CAPTURE)
     build_larc_pages(out, rom, descriptors, {p["algorithm"] for p in manifest}, ids)
     for preset in manifest:
         preset["parameter_ids"] = {index: ids[preset["algorithm"], index] for index in preset["faders"]}

@@ -799,7 +799,7 @@ OSStatus setParameter(void* instance, AudioUnitParameterID id, AudioUnitScope sc
         return noErr;
     }
 #endif
-    if (id >= parameters.size()) return kAudioUnitErr_InvalidParameter;
+    if (!larc::isControl(id)) return kAudioUnitErr_InvalidParameter;
     const auto route = unit.routing.load();
     const auto machine = unit.machineFor(id, route);
     const auto token = unit.tokenForMachine(machine);
@@ -836,7 +836,7 @@ OSStatus schedule(void* instance, const AudioUnitParameterEvent* events, UInt32 
             continue;
         }
 #endif
-        if (id >= parameters.size()) return kAudioUnitErr_InvalidParameter;
+        if (!larc::isControl(id)) return kAudioUnitErr_InvalidParameter;
         unsigned machine = unit.machineFor(id, route);
         if (!unit.hasFader(machine, id)) return kAudioUnitErr_InvalidParameter;
         const auto word = parameterWord(unit, machine, id, event.eventValues.immediate.value);
