@@ -63,7 +63,7 @@ class Bank {
         }
 #endif
 #ifdef LEX480_MASTERING_LEVELS
-        if (larc::masteringLevel(presets[index].family).coarse != larc::invalid) {
+        if (lex480::rom::usesMasteringProms(presets[index].family)) {
             control = masteringRows.data();
             fallback = masteringCandidates.data();
         }

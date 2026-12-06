@@ -289,7 +289,9 @@ PcodeCpu::PcodeCpu(const std::filesystem::path& prepared, std::string_view name,
     if (counterSize == 0 || counterSize > 4 || counterRegister + std::uint64_t{counterSize} > registers.size())
         throw std::runtime_error("Prepared PC storage exceeds byte backing");
     sp = registerIndex("SP");
-    if (!little) {
+    if (little) {
+        z80FlagsOffset = names[registerIndex("AF")].offset;
+    } else {
         xf = registerIndex("XF");
         cf = registerIndex("CF");
         vf = registerIndex("VF");
@@ -321,7 +323,12 @@ PcodeCpu::PcodeCpu(const std::filesystem::path& prepared, std::string_view name,
             std::memcpy(&insn.signature, insn.bytes.data(), 8);
             insn.signatureMask = mask(length);
         }
-        if (!little && length >= 2) {
+        if (little) {
+            const bool cb = length == 2 && bytes[0] == 0xcb;
+            const bool indexed = length == 4 && (bytes[0] == 0xdd || bytes[0] == 0xfd) && bytes[1] == 0xcb;
+            if ((cb || indexed) && (bytes.back() & 0xc0) == 0x40)
+                insn.testedBitMask = 1u << ((bytes.back() >> 3) & 7);
+        } else if (length >= 2) {
             const auto opcode = unpack<false>(insn.bytes.data(), 2);
             insn.fixExtend = (opcode & 0xf130) == 0xd100 && (opcode & 0xc0) != 0xc0;
             insn.divuIndirect = (opcode & 0xf1f8) == 0x80d0; // DIVU.W (An),Dn
@@ -610,8 +617,9 @@ void PcodeCpu::im1() {
 void PcodeCpu::noteWrite(std::uint32_t address, unsigned size, std::uint64_t value) {
     const bool captured = watch == Watch::Slave ? watchedSlave(address) :
         watch == Watch::Peak ? (address == 0 || address == peakA || address == peakB) :
-        watch == Watch::PitchAperture && (address == 0xc0015 ||
-            (counter >= 0x6cfc0 && counter < 0x6d376 && (address & 0xfa000) == 0x48000));
+        watch == Watch::PitchAperture ? (address == 0xc0015 ||
+            (counter >= 0x6cfc0 && counter < 0x6d376 && (address & 0xfa000) == 0x48000)) :
+        watch == Watch::EqAperture && (address & 0xfa000) == 0x48000;
     if (!captured) return;
     if (writeCount == writes.size()) {
         fail("too many watched writes per instruction");
@@ -684,6 +692,15 @@ void PcodeCpu::divideUnsignedWordIndirect(const Instruction& instruction) {
     jump(counter + instruction.length);
 }
 
+void PcodeCpu::finishBitTest(const Instruction& instruction) {
+    if (!instruction.testedBitMask) return;
+    // SLEIGH 12.1.4 writes Z, H and N for Z80 BIT. Hardware also copies Z
+    // into P/V and sets S when BIT 7 finds the operand's sign bit set.
+    auto& flags = registers[z80FlagsOffset];
+    const unsigned signAndParity = (flags & 0x40) ? 0x04 : (instruction.testedBitMask & 0x80);
+    flags = (flags & ~0x84u) | signAndParity;
+}
+
 template<bool LE>
 bool PcodeCpu::execute() {
     if (counter >= codeAt.size()) {
@@ -721,6 +738,7 @@ bool PcodeCpu::execute() {
         if (fault) return false;
         jump(next);
         ++specializedInstructions;
+        if constexpr (LE) finishBitTest(instruction);
         return instruction.fixExtend;
     }
     const auto* ops = operations.data() + instruction.opBegin;
@@ -807,6 +825,7 @@ bool PcodeCpu::execute() {
         }
     }
     jump(counter + instruction.length);
+    if constexpr (LE) finishBitTest(instruction);
     return instruction.fixExtend;
 }
 

@@ -306,6 +306,9 @@ def pack_runtime(resources, manifest):
                 if image[0x0c:0x0f] != bytes(3) or z80[0x0c:0x0f] != b"\x32\x00\x40":
                     raise ValueError(f"{preset['slot']} has an unexpected Stereo Adjust PGSEL overlay")
                 ranges = ((0, 0x0c), (0x0f, 0x27), *ranges[1:])
+            if preset["algorithm"] in (0x32, 0x70):
+                # The Z80 loader uses ten 8-byte SRAM records at 07cd.
+                ranges = (*ranges[:-1], (0x3b, 0x7cd), (0x81d, len(z80)))
             state = (remove_rom(source / f"{name}.state", MEMORY, 0x20000, host, chips) if name == "host"
                      else remove_rom(source / f"{name}.state", 0x10000, 0, z80, ranges))
             (folder / f"{name}.state.gz").write_bytes(gzip.compress(state, compresslevel=5, mtime=0))

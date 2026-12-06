@@ -133,8 +133,8 @@ struct Aru {
             if (!hasFirst) return MissingFirst;
             if (hasMiddle) return RepeatedMiddle;
             if (holdWideOperand) {
-                // Stereo Adjust and PONS keep the multiplicand across
-                // the coefficient reload. U80 still selects the addend.
+                // The Mastering filters keep the multiplicand across the
+                // coefficient reload. U80 still selects the final addend.
                 widePartial = operand * (lowDigit + (slot.digit << 5));
                 if constexpr (TrackUnknown) partialKnown = operandKnown || (!lowDigit && !slot.digit);
                 hasMiddle = true;
