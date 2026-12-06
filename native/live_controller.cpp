@@ -1,7 +1,9 @@
 #include "controller_api.hpp"
+#include "ambience_controls.hpp"
 #include "effects_controls.hpp"
 #include "hsp_api.hpp"
 #include "pcode_cpu.hpp"
+#include "random_hall_controls.hpp"
 #include "rom_v410.hpp"
 
 #include <algorithm>
@@ -68,7 +70,7 @@ using Clock = std::chrono::steady_clock;
 using Pages = std::array<std::array<std::uint8_t, pageBytes>, 2>;
 
 enum class ControlFamily : std::uint8_t {
-    Prepared, LargeHall = 2, TwinDelays = 3, Effects = 5, RoomPlate = 6, PrimeTime = 0x25
+    Prepared, LargeHall = 2, TwinDelays = 3, Effects = 5, RoomPlate = 6, PrimeTime = 0x25, RandomHall = 0x67, Ambience = 0x68
 };
 
 std::span<const std::uint8_t> factoryRecord(const rom::Images& images, unsigned program) {
@@ -385,6 +387,13 @@ private:
     }
     void loadHallControls(const rom::Images&, unsigned offset);
     void loadLargeHall(const rom::Images&);
+    void loadHallFirmware(const rom::Images&);
+    void loadRandomHall(const rom::Images&);
+    RandomHallControls::Words randomHallWords() const noexcept;
+    unsigned randomHallSize() const noexcept;
+    void appendRandomHallSetup();
+    void appendRandomHallRouting();
+    bool editRandomHall();
     bool editLargeHall();
     void loadEffects(const rom::Images&);
     void appendEffects(unsigned parameter, bool startup);
@@ -411,6 +420,11 @@ private:
     void appendHallSetup();
     void appendStandby(unsigned firstProcessor);
     void appendHallRestart();
+    void appendHallReset();
+    void loadAmbience(const rom::Images&);
+    bool editAmbience();
+    AmbienceControls::Words ambienceWords() const noexcept;
+    void appendAmbienceSetup(const AmbienceControls::Words&);
     void loadHallCommandData(unsigned processor, std::uint8_t opcode);
     void serviceHallPeak();
     void appendZ80(unsigned processor, std::uint8_t command, std::span<const std::uint8_t> data,
@@ -460,6 +474,7 @@ private:
     struct FreezeTask {
         HostContext context;
         std::uint64_t wake = 0;
+        std::uint64_t foregroundWake = 0;
         int slave = -1;
         bool live = false;
     } freeze;
@@ -467,6 +482,9 @@ private:
     bool markSingleEdit = false;
     ControlFamily nativeFamily = ControlFamily::Prepared;
     std::optional<EffectsControls> effectsControls;
+    std::optional<AmbienceControls> ambienceControls;
+    std::optional<RandomHallControls> randomHall;
+    unsigned activeAmbienceSize = 0;
     bool useRomFader = false;
     std::array<std::uint8_t, 81> delayLevelCurve{};
     std::array<std::array<std::uint16_t, 9>, 2> delayPanCurves{};
@@ -515,12 +533,37 @@ private:
     unsigned activeHallSize = 0;
     unsigned hallPeakSubscribers = 0;
     struct Z80Command {
-        enum class Action : std::uint8_t { Mailbox, ResetHall };
+        enum class Action : std::uint8_t { Mailbox, ResetHall, StartFreeze, WaitForFreezeFilter, FreezeGate };
         unsigned processor;
         std::uint8_t opcode, firstByte, size;
         std::array<std::uint8_t, 12> data;
         Action action = Action::Mailbox;
     };
+    struct NativeFreeze {
+        enum class Phase { Finite, Entering, EnteringOneRampComplete, Complete, LeavingOneRampComplete };
+        Phase phase = Phase::Finite;
+        std::array<HallFilter, 4> filters{};
+        std::array<HallGainRoute, 8> input{};
+        std::array<HallGainRoute, 2> output{};
+        std::array<Z80Command, 16> commands{};
+        unsigned next = 0, count = 0;
+        unsigned inputLevel = 0, inputTarget = 0, filterLevel = 0;
+        std::uint64_t wake = 0, editWake = 0;
+        int slave = -1;
+        bool alive = false, finishAfterCommands = false, resumeThawInput = false;
+    } nativeFreeze;
+    void loadFreezeRoutes(const rom::Images&);
+    unsigned freezeWord(unsigned index, unsigned limit) const noexcept;
+    void appendFreezeOutput(unsigned gain);
+    void appendFreezeCommand(unsigned processor, std::uint8_t opcode, std::initializer_list<std::uint8_t>,
+                             std::uint8_t first, Z80Command::Action = Z80Command::Action::Mailbox);
+    void setFreezeGate(unsigned processor, std::uint8_t value);
+    void armFreezeTask();
+    void enterNativeFreeze();
+    void leaveNativeFreeze();
+    bool nativeFreezeRunnable() const;
+    void makeFreezeStep();
+    void runNativeFreeze();
     std::array<Z80Command, 128> nativeCommands{};
     unsigned nextNativeCommand = 0, nativeCommandCount = 0;
     std::vector<std::uint8_t> record;
@@ -568,6 +611,10 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
             loadEffects(*imported);
         else if (nativeFamily == ControlFamily::PrimeTime)
             loadPrimeTime(*imported);
+        else if (nativeFamily == ControlFamily::Ambience)
+            loadAmbience(*imported);
+        else if (nativeFamily == ControlFamily::RandomHall)
+            loadRandomHall(*imported);
         else
             throw std::runtime_error("Unsupported native V4.10 algorithm");
         if (fault) throw std::runtime_error(errorText());
@@ -1013,6 +1060,9 @@ bool Controller::hostBoundary() {
 #include "large_hall_control.inc"
 #include "effects_control.inc"
 #include "prime_time_control.inc"
+#include "ambience_control.inc"
+#include "random_hall_control.inc"
+#include "random_hall_freeze.inc"
 
 void Controller::appendZ80(unsigned processor, std::uint8_t opcode, std::span<const std::uint8_t> data,
                            std::uint8_t firstByte) {
@@ -1034,6 +1084,11 @@ void Controller::advanceNativeEdit() {
         const auto& done = nativeCommands[nextNativeCommand - 1];
         if (done.opcode == 0x29) hallPeakSubscribers |= 1u << done.processor;
     }
+    if (nextNativeCommand < nativeCommandCount &&
+        nativeCommands[nextNativeCommand].action == Z80Command::Action::StartFreeze) {
+        armFreezeTask();
+        ++nextNativeCommand;
+    }
     if (nextNativeCommand == nativeCommandCount) {
         nextNativeCommand = nativeCommandCount = 0;
         editing = false;
@@ -1041,14 +1096,22 @@ void Controller::advanceNativeEdit() {
         return;
     }
 
-    const auto& message = nativeCommands[nextNativeCommand++];
+    const auto& message = nativeCommands[nextNativeCommand];
+    if (message.action == Z80Command::Action::WaitForFreezeFilter &&
+        slaves[message.processor].cpu.value(0x1f06, 1)) {
+        nativeFreeze.editWake = irqNumber + 1;
+        return;
+    }
+    nativeFreeze.editWake = 0;
+    ++nextNativeCommand;
     if (message.action == Z80Command::Action::ResetHall) {
 #ifdef LEX480_HALL_RESET_PROBE
         beginNativeHallReset();
 #endif
         return;
     }
-    if (usesHallControl()) loadHallCommandData(message.processor, message.opcode);
+    if (usesHallControl() || nativeFamily == ControlFamily::Ambience || nativeFamily == ControlFamily::RandomHall)
+        loadHallCommandData(message.processor, message.opcode);
     sendZ80(message.processor, message.opcode, std::span(message.data).first(message.size), message.firstByte);
     waitingSlave = message.processor;
 }
@@ -1124,11 +1187,20 @@ bool Controller::pitchHostWait() {
 
 void Controller::pumpHost() {
     if (fault) return;
+    if (nativeFreeze.slave >= 0 || (!editing && nativeFreezeRunnable())) {
+        if (nativeFreezeRunnable()) runNativeFreeze();
+        if (fault || nativeFreeze.slave >= 0) return;
+    }
     if (freeze.slave >= 0 || (!editing && freezeRunnable())) {
         if (freezeRunnable()) runFreeze();
         if (fault || freeze.slave >= 0) return;
     }
     if (waitingSlave >= 0 && !slaves[waitingSlave].interruptDone(cursor)) return;
+    if (freeze.foregroundWake > irqNumber) return;
+    if (nativeFreeze.editWake) {
+        if (nativeFreeze.editWake <= irqNumber) advanceNativeEdit();
+        return;
+    }
     if (!queuedEdits && !editing) return;
     const auto start = profiling ? Clock::now() : Clock::time_point{};
     const auto cpuStart = profiling ? threadNanos() : 0;
@@ -1160,7 +1232,8 @@ void Controller::pumpHost() {
                 record[offset + 1] = static_cast<std::uint8_t>(current.value);
             }
         }
-        if (editTwinDelays() || editLargeHall() || editEffects() || editPrimeTime()) return;
+        if (editTwinDelays() || editLargeHall() || editEffects() || editPrimeTime() || editAmbience() ||
+            editRandomHall()) return;
     }
     if (!legacyHost) {
         fail("No control path for native program", current.parameter);
@@ -1225,6 +1298,15 @@ void Controller::pumpHost() {
             }
         }
 #endif
+        if (host.pc() == 0x9845e && host.value(0xbe70, 2) == 0x67 &&
+            host.value(host.reg(hostSp), 4) == 0x72cb6 && argument(0) == 1) {
+            // Foreground re-entry to Infinite can wait for the end of a
+            // previous Z80 filter transition on the same ROM sleep service.
+            host.setReg(hostD1, 1);
+            freeze.foregroundWake = irqNumber + 1;
+            returnHost(0);
+            return;
+        }
         if (pitchBoard && pitchHostWait()) return;
         if (hostBusWatch == PcodeCpu::Watch::EqAperture &&
             (host.pc() == 0x6e4a2 || host.pc() == 0x6ed98)) {
@@ -1371,12 +1453,12 @@ unsigned Controller::timer(std::uint64_t deadline, const std::uint32_t* input) {
         emit(irq, -1, DuartIrq, 0x67324, 0x40005, 0x08);
         if (legacyHost) {
             if (!serviceRomPeak(irq)) return boundary;
-        } else if (usesHallControl()) {
 #ifdef LEX480_HALL_RESET_PROBE
-            if (resetProbe.loaderGuard) emit(irq,-1,ProbePeakExit,0x67218,0x421,1,0);
-            else
+        } else if (resetProbe.loaderGuard) {
+            emit(irq, -1, ProbePeakExit, 0x67218, 0x421, 1, 0);
 #endif
-                serviceHallPeak();
+        } else if (usesHallControl()) {
+            serviceHallPeak();
         } else {
             // These programs sample input peaks on IRQ5 and have no DSP peak subscriptions.
             const auto peakWord = (std::uint32_t{peak[0]} << 24) | (std::uint32_t{peak[1]} << 16);

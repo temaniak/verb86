@@ -81,14 +81,16 @@ def z80_only(source, target, slot):
 def board_events(events):
     # The ROM trace can label a pending interrupt with the paused 68008 PC.
     # Compare its time independently of which foreground controller is used.
-    return [event[:3] + (0,) + event[4:] if event[2] in (24, 25) else event
-            for event in events if event[2] != 28]
+    return [event[:3] + (0,) + event[4:] if event[2] in (8, 24, 25) else event
+            for event in events if event[2] != 28 and (event[2] != 8 or event[1] >= 0)]
 
 
 def compare(effect, native_prepared, name, signal, changes, block=128):
     with effect.open(False) as rom, effect.open(True, native_prepared) as native:
         # Include the ports, bus grant and DMA actions during warm Size reloads.
-        extra_events = tuple(range(14, 27)) if any(parameter == 0 for _, parameter, _ in changes) else ()
+        extra_events = (8,)
+        if any(parameter == 0 for _, parameter, _ in changes):
+            extra_events += tuple(range(14, 27))
         ref, expected, ref_count = effect.render(rom, signal, changes, block, extra_events)
         pcm, observed, count = effect.render(native, signal, changes, block, extra_events)
     different = np.flatnonzero(np.any(pcm != ref, axis=1))
@@ -173,16 +175,27 @@ def check(effect, native_prepared):
 
 def check_bank(args, prepared):
     catalog = load_catalog(args.rom_dir / "host-68008-v410.bin")
-    algorithm = {"large-hall": 2, "room-plate": 6}[args.bank]
+    algorithm = {"large-hall": 2, "room-plate": 6, "random-hall": 0x67, "ambience": 0x68}[args.bank]
     hall_programs = [program for program in catalog["programs"] if program["algorithm"] == algorithm]
     rng = np.random.default_rng(48002)
     noise = rng.integers(-16000, 16001, (98_304, 2), dtype=np.int32)
     impulse = np.zeros_like(noise)
     impulse[4096] = [28672, 0]
     impulse[49664] = [0, -23552]
-    changes = [(8192 + 2048 * index, index, value) for index, (_, value, _) in enumerate(CONTROLS)
-               if algorithm == 2 or not 11 <= index <= 18]
-    changes.extend([(64_000, 0, 0), (64_127, 4, 201), (82_667, 0, 31)])
+    if algorithm == 0x68:
+        controls = {0: 30, 1: 160, 2: 29, 3: 100, 4: 26, 5: 40, 6: 88, 7: 45, 9: 701, 10: 803}
+        changes = [(8192 + 4096 * i, index, value) for i, (index, value) in enumerate(controls.items())]
+        changes.extend([(64_000, 0, 0), (64_127, 9, 201), (79_515, 0, 44), (86_003, 0, 44)])
+    elif algorithm == 0x67:
+        controls = (24, 160, 35, 7, 126, 67, 45, 80, 19, 51, 22, 79, 10, 52, 18, 19,
+                    40, 53, 65, 16, 29, 103, None, 155, 91)
+        changes = [(8192 + 2048 * index, index, value) for index, value in enumerate(controls)
+                   if value is not None]
+        changes.extend([(64_000, 0, 0), (64_127, 4, 201), (83_525, 0, 38), (88_903, 0, 38)])
+    else:
+        changes = [(8192 + 2048 * index, index, value) for index, (_, value, _) in enumerate(CONTROLS)
+                   if algorithm == 2 or not 11 <= index <= 18]
+        changes.extend([(64_000, 0, 0), (64_127, 4, 201), (82_667, 0, 31)])
     for program in hall_programs:
         effect = LargeHall(args.binary, args.resources, args.rom_dir, program)
         pages = compare_start(effect, prepared)
@@ -194,14 +207,53 @@ def check_bank(args, prepared):
         yield {"slot": effect.slot, "wcs": [sha256(page).hexdigest() for page in pages], "checks": results}
 
 
+def check_infinite(args, prepared):
+    catalog = load_catalog(args.rom_dir / "host-68008-v410.bin")
+    cases = (
+        ("11.1", "release_during_entry", 98_304, [(3201, 2, 64), (3800, 2, 43)]),
+        ("11.1", "edit_during_burst_and_size_reset", 196_608,
+         [(3201, 2, 64), (8911, 0, 37), (15_137, 23, 111), (23_013, 15, 51),
+          (27_000, 19, 14), (54_673, 0, 0)]),
+        ("11.1", "settled_release_and_reentry", 1_119_968,
+         [(3201, 2, 64), (420_037, 1, 191), (525_211, 1, 255), (825_037, 2, 43),
+          (991_521, 2, 64)]),
+        ("11.1", "repeat_infinite_at_sustain", 997_824,
+         [(3201, 2, 64), (825_037, 2, 64)]),
+        ("11.1", "startup_input_gate_target", 210_048,
+         [(127, 22, 255), (3201, 2, 64), (29_871, 22, 190), (68_117, 2, 43)]),
+        ("14.0", "infinite_other_preset", 741_600,
+         [(3201, 2, 64), (25301, 24, 31), (650_013, 2, 28)]),
+    )
+    rng = np.random.default_rng(48067)
+    effects = {}
+    results = []
+    for slot, name, frames, changes in cases:
+        if slot not in effects:
+            program = next(item for item in catalog["programs"] if item["slot"] == slot)
+            effect = LargeHall(args.binary, args.resources, args.rom_dir, program)
+            compare_start(effect, prepared)
+            effects[slot] = effect
+        signal = rng.integers(-16000, 16001, (frames, 2), dtype=np.int32)
+        for block in (128, 256):
+            row = compare(effects[slot], prepared, name, signal, changes, block)
+            results.append({"slot": slot, **row})
+        print(f"{slot} {name} matches ROM LARC", flush=True)
+    return {"sample_rate": 48000, "infinite": results}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("binary", "resources", "rom-dir", "out"):
         parser.add_argument("--" + key, required=True, type=Path)
-    parser.add_argument("--bank", choices=("large-hall", "room-plate"), help="Compare every preset in the selected family")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--bank", choices=("large-hall", "room-plate", "random-hall", "ambience"),
+                           help="Compare every preset in the selected family")
+    scenarios.add_argument("--infinite", action="store_true", help="Compare Random Hall freeze, release and Size during hold")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="large-hall-z80-") as directory:
-        if args.bank:
+        if args.infinite:
+            report = check_infinite(args, Path(directory))
+        elif args.bank:
             report = {"sample_rate": 48000, "bank": list(check_bank(args, Path(directory)))}
         else:
             effect = LargeHall(args.binary, args.resources, args.rom_dir)

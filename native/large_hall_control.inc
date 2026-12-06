@@ -257,15 +257,14 @@ void Controller::loadHallCommandData(unsigned processor, std::uint8_t opcode) {
     switch (opcode) {
     case 0x1a: cpu.putBytes(0x1b00, hallStandby); break;
     case 0x01: cpu.putBytes(mailbox + 2, hallPrograms[processor]); break;
-    case 0x36: cpu.putBytes(mailbox + 6, hallSizeRoutes[processor]); break;
+    case 0x36:
+        if (nativeFamily != ControlFamily::Ambience) cpu.putBytes(mailbox + 6, hallSizeRoutes[processor]);
+        break;
     default: break;
     }
 }
 
 void Controller::loadLargeHall(const rom::Images& images) {
-#ifndef LEX480_HALL_RESET_PROBE
-    throw std::runtime_error("Large Hall requires support for clocked HSP reset");
-#endif
     if (faderWords != hallWordLimits.size())
         throw std::runtime_error("Invalid Large Hall V4.10 factory record");
     const bool roomPlate = nativeFamily == ControlFamily::RoomPlate;
@@ -283,12 +282,25 @@ void Controller::loadLargeHall(const rom::Images& images) {
     copy(roomPlate ? 0x09c470 : 0x09adb6, hallPrograms[1]);
     copy(0x09b420 + offset, hallSizeRoutes[0]);
     copy(0x09b42c + offset, hallSizeRoutes[1]);
+    appendStandby(1);
+    appendHallSetup();
+    loadHallFirmware(images);
+    activeHallSize = hallPosition(hallSize);
+    hallPeakSubscribers = 3;
+}
+
+void Controller::loadHallFirmware(const rom::Images& images) {
+#ifndef LEX480_HALL_RESET_PROBE
+    throw std::runtime_error("Hall firmware requires support for clocked HSP reset");
+#endif
+    const auto hostRom = std::span(images.host);
+    const auto romData = [hostRom](unsigned address, unsigned size) {
+        return hostRom.subspan(address - rom::base, size);
+    };
     for (unsigned processor : {1u, 0u}) {
         slaves[processor].cpu.resetZ80(images.z80);
         settleZ80(processor);
     }
-    appendStandby(1);
-    appendHallSetup();
     const auto idlePass = [&](unsigned processor) {
         advanceSlave<true>(processor, slaves[processor].tick + 1);
         settleZ80(processor);
@@ -298,7 +310,9 @@ void Controller::loadLargeHall(const rom::Images& images) {
         auto& cpu = slaves[command.processor].cpu;
         if (command.opcode == 0x01) {
             cpu.putBytes(0x1b00, romData(0x08a82a, 512));
-            cpu.putBytes(0x0b00, romData(0x08aa2e, 1024));
+            if (nativeFamily == ControlFamily::RandomHall || nativeFamily == ControlFamily::Ambience)
+                cpu.putBytes(0x1300, romData(0x0713e0, 1408));
+            if (nativeFamily != ControlFamily::Ambience) cpu.putBytes(0x0b00, romData(0x08aa2e, 1024));
             cpu.jump(0);
             cpu.setReg(cpu.registerIndex("I"), 0);
             cpu.setReg(cpu.registerIndex("R"), 0);
@@ -321,8 +335,6 @@ void Controller::loadLargeHall(const rom::Images& images) {
         slave.seenPeak.fill(-1);
     }
     dabFeedback = true;
-    activeHallSize = hallPosition(hallSize);
-    hallPeakSubscribers = 3;
 #ifdef LEX480_HALL_RESET_PROBE
     prepareNativeHallReset(romData(0x08a82a, 512));
 #endif
@@ -334,6 +346,11 @@ void Controller::appendHallRestart() {
     activeHallSize = size;
     hallPeakSubscribers = 0;
     appendStandby(0);
+    appendHallReset();
+    appendHallSetup();
+}
+
+void Controller::appendHallReset() {
     if (nativeCommandCount == nativeCommands.size()) {
         fail("Native Z80 command buffer exceeded");
         return;
@@ -341,7 +358,6 @@ void Controller::appendHallRestart() {
     auto& reset = nativeCommands[nativeCommandCount++];
     reset = {};
     reset.action = Z80Command::Action::ResetHall;
-    appendHallSetup();
 }
 
 void Controller::serviceHallPeak() {

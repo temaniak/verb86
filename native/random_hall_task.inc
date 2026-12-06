@@ -25,11 +25,13 @@ bool Controller::freezeRunnable() const {
 }
 
 int Controller::activeMailbox() const {
+    if (nativeFreeze.slave >= 0) return nativeFreeze.slave;
     return freeze.slave >= 0 ? freeze.slave : waitingSlave;
 }
 
 bool Controller::pendingHost() const {
-    return editing || queuedEdits || freeze.slave >= 0 || freezeRunnable();
+    return editing || queuedEdits || freeze.slave >= 0 || freezeRunnable() ||
+           nativeFreeze.slave >= 0 || nativeFreezeRunnable();
 }
 
 void Controller::runFreeze() {
@@ -147,6 +149,7 @@ bool Controller::freezeServices() {
         if (host.step() && pc != 0x72cc2) {
             const auto value = host.value(address + offset, 1);
             slaves[id].cpu.put(offset, value, 1);
+            emit(cursor, id, HostRam, pc, offset, value, 1);
         }
         return true;
     }
