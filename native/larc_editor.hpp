@@ -16,6 +16,7 @@ public:
     virtual bool extraPosition(unsigned id, unsigned position) const = 0;
     virtual void killDry(bool enabled) = 0;
     virtual void action() = 0;
+    virtual void setRouting(Routing) = 0;
     virtual juce::String romSource() const = 0;
     virtual void chooseRom(const juce::String&) = 0;
 };

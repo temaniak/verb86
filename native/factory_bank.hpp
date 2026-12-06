@@ -158,9 +158,11 @@ class Bank {
 
 public:
     static unsigned index(unsigned board, std::uint64_t token) { return token ? token & 255 : board; }
-    static bool hasFader(const larc::Control& control, std::uint64_t token) {
-        const auto& preset = presets[index(control.board, token)];
-        return preset.family == control.family && (preset.faders & (1u << control.index));
+    static bool hasFader(const larc::Control& control, unsigned machine, std::uint64_t token) {
+        const auto& preset = presets[index(machine, token)];
+        // The factory layout group distinguishes Hall and Delay,
+        // which share family code zero in the host parameter tables.
+        return preset.board == control.board && preset.family == control.family && (preset.faders & (1u << control.index));
     }
     std::uint64_t desired(unsigned board) const { return requested[board].load(std::memory_order_acquire); }
 #ifdef LEX480_EXTERNAL_ROM
@@ -263,10 +265,9 @@ public:
     // The RT entry only publishes an index and signals the control worker.
     // Resident Hall/Delay states are still selectable at the exact sample.
     template<typename Notify>
-    bool select(unsigned position, std::atomic<std::uint64_t>& selectedBoard,
+    bool select(unsigned position, unsigned board, std::atomic<std::uint64_t>* selectedBoard,
                 bool controlThread, bool resetFactory, Notify notify) {
-        if (!available(presets[position])) return false;
-        const unsigned board = presets[position].board;
+        if (position >= presets.size() || board >= requested.size() || !available(presets[position])) return false;
         auto token = desired(board);
         bool newState = false;
         while (resetFactory || index(board, token) != position) {
@@ -276,7 +277,7 @@ public:
                 break;
             }
         }
-        const bool changedBoard = selectedBoard.exchange(board, std::memory_order_acq_rel) != board;
+        const bool changedBoard = selectedBoard && selectedBoard->exchange(board, std::memory_order_acq_rel) != board;
         if (!newState && !changedBoard) return true;
         if (controlThread) {
             const bool ok = prepare(board);

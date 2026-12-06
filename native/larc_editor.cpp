@@ -301,8 +301,19 @@ public:
 
         button(program, "lex480-program", "", {43, 60, 416, 32}, Face::ScreenLabel, screenFont, [this] { showPrograms(); });
         program.setTitle("Bank and Program");
-        button(bank, "lex480-bank", "", {34, 147, 258, 66}, Face::Caption, font(25, true), [this] { showBanks(); });
+        button(bank, "lex480-bank", "", {34, 147, 258, 37}, Face::Caption, font(25, true), [this] { showBanks(); });
         bank.setTitle("Bank");
+        button(cfg, "lex480-cfg", "Single", {34, 192, 154, 30}, Face::Key, controlFont, [this] { showConfigurations(); });
+        cfg.setTitle("Configuration");
+        button(machine, "lex480-mach", "MACH A", {196, 192, 96, 30}, Face::Key, controlFont, [this] {
+            auto route = state.route;
+            if (!lex480::dual(route.mode)) return;
+            route.focus = 1 - route.focus;
+            changeRouting(route);
+        });
+        machine.setTitle("Edit Machine");
+        button(monitor, "lex480-monitor", "Main", {319, 200, 118, 26}, Face::Key, controlFont, [this] { showMonitoring(); });
+        monitor.setTitle("Stereo Output");
         button(previous, "lex480-page-back", juce::String::fromUTF8("‹"), {471, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(-1); });
         previous.setTitle("Previous Page");
         button(next, "lex480-page-next", juce::String::fromUTF8("›"), {692, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(1); });
@@ -438,6 +449,46 @@ private:
 
     void showPrograms() {
         picker.show(*browse, current);
+    }
+
+    static constexpr std::array configurations{"Single", "Stereo Split", "Mono Split", "Cascade"};
+    static constexpr std::array monitors{"Main", "Aux", "Main + Aux"};
+
+    void changeRouting(lex480::Routing route) {
+        cancelEdit();
+        picker.setVisible(false);
+        unit.setRouting(route);
+        refresh();
+    }
+
+    void showConfigurations() {
+        juce::PopupMenu menu;
+        const auto currentMode = std::max(1u, static_cast<unsigned>(state.route.mode));
+        for (unsigned i = 0; i < configurations.size(); ++i)
+            menu.addItem(i + 1, configurations[i], true, currentMode == i + 1);
+        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&cfg).withParentComponent(&viewport),
+                           [safe = juce::Component::SafePointer<Panel>(this)](int result) {
+            if (!safe || !result) return;
+            auto route = safe->state.route;
+            route.mode = static_cast<lex480::Configuration>(result);
+            if (!lex480::dual(route.mode)) route.focus = 0;
+            if (!lex480::split(route.mode) && route.monitor == lex480::Monitor::Mix) route.monitor = lex480::Monitor::Main;
+            safe->changeRouting(route);
+        });
+    }
+
+    void showMonitoring() {
+        juce::PopupMenu menu;
+        const auto count = lex480::split(state.route.mode) ? monitors.size() : monitors.size() - 1;
+        for (unsigned i = 0; i < count; ++i)
+            menu.addItem(i + 1, monitors[i], true, static_cast<unsigned>(state.route.monitor) == i);
+        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&monitor).withParentComponent(&viewport),
+                           [safe = juce::Component::SafePointer<Panel>(this)](int result) {
+            if (!safe || !result) return;
+            auto route = safe->state.route;
+            route.monitor = static_cast<lex480::Monitor>(result - 1);
+            safe->changeRouting(route);
+        });
     }
 
     void showBanks() {
@@ -593,12 +644,18 @@ private:
     }
 
     bool samePreset(const lex480::EditorState& snapshot) const {
-        return snapshot.preset == state.preset && snapshot.token == state.token;
+        return snapshot.preset == state.preset && snapshot.token == state.token
+            && snapshot.machine == state.machine && snapshot.route.mode == state.route.mode;
     }
 
     void present(const lex480::EditorState& snapshot) {
         const bool moved = !samePreset(snapshot);
         state = snapshot;
+        cfg.setButtonText(configurations[std::max(1u, static_cast<unsigned>(state.route.mode)) - 1]);
+        machine.setButtonText(lex480::dual(state.route.mode) && state.machine == 1 ? "MACH B" : "MACH A");
+        machine.setEnabled(lex480::dual(state.route.mode));
+        monitor.setButtonText(monitors[static_cast<unsigned>(state.route.monitor)]);
+        monitor.setEnabled(lex480::dual(state.route.mode) && !state.separateAux);
         if (!current || current->number != snapshot.preset) {
             for (const auto& group : browserBanks) {
                 const auto pick = std::find_if(group.programs.begin(), group.programs.end(),
@@ -753,7 +810,7 @@ private:
     unsigned zoom = initialZoom, pending = larc::invalid;
     FaderLook faderLook;
     juce::Label heading, scaleText, mixText, detail, pageText, keypadText;
-    PanelButton smaller, bigger, romInput, drier, wet, wetter, kill, program, bank, previous, next;
+    PanelButton smaller, bigger, romInput, drier, wet, wetter, kill, program, bank, cfg, machine, monitor, previous, next;
     std::array<PanelButton, 10> keys;
     std::array<PanelButton, 6> names, values;
     std::array<juce::Slider, 6> sliders;

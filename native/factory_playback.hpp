@@ -2,6 +2,7 @@
 
 #include "controller_api.hpp"
 #include "larc_parameters.hpp"
+#include "machine_routing.hpp"
 #ifdef LEX480_FACTORY_REVERBS
 #ifdef LEX480_PORTABLE_FACTORY
 #include "portable_factory.hpp"
@@ -14,20 +15,23 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace lex480::playback {
 inline constexpr unsigned maxFrames = 512, maxEdits = 16, maxScheduled = 64;
 inline constexpr float pcmScale = 1 << 17;
 using larc::parameters;
 using larc::program;
+static_assert(std::atomic<Routing>::is_always_lock_free);
 
 struct ProgramState {
     Lex480Controller* engine = nullptr;
     bool first = true;
     std::uint64_t token = 0;
+    std::array<unsigned, parameters.size()> applied{};
 };
 struct ScheduledEdit {
-    unsigned offset, parameter, value;
+    unsigned offset, parameter, value, machine;
     std::uint64_t token;
 };
 
@@ -36,118 +40,195 @@ struct Playback {
     Host host;
     std::array<ProgramState, 2> boards{};
     unsigned active = 0;
-    std::array<std::uint32_t, 2 * maxFrames> pcmIn;
-    std::array<std::int32_t, 2 * maxFrames> pcmOut;
+    Configuration renderedMode = Configuration::Legacy;
+    std::array<std::uint32_t, 2 * maxFrames> pcmIn, routedIn;
+    std::array<std::int32_t, 2 * maxFrames> pcmOut, pcmAux;
+    std::array<std::int32_t, 2> cascadeAuxDelay{};
     std::array<ScheduledEdit, maxScheduled> scheduled;
     unsigned scheduledCount = 0;
-    std::array<std::atomic<std::uint64_t>, parameters.size()> values{};
-    std::array<unsigned, parameters.size()> applied{};
+    std::array<std::array<std::atomic<std::uint64_t>, parameters.size()>, 2> values{};
+    std::atomic<std::uint64_t> legacySelection{0};
+    std::atomic<Routing> routing{};
 #ifdef LEX480_FACTORY_REVERBS
     factory::Bank bank;
     std::atomic<bool> killDry{false};
+    std::array<std::atomic<bool>, 2> machineDry{};
 #ifdef LEX480_PITCH_FADERS
-    std::atomic<std::uint64_t> pitchDisplay{0};
+    std::array<std::atomic<std::uint64_t>, 2> pitchDisplay{};
 #endif
 #if defined(LEX480_PITCH_FADERS) || defined(LEX480_DOPPLER_FADERS)
-    std::atomic<std::uint64_t> larcActionRequest{0};
+    std::array<std::atomic<std::uint64_t>, 2> larcActionRequest{};
 #endif
 #endif
 #ifdef LEX480_EXTERNAL_ROM
-    std::array<float, 2> dryHistory{};
-#endif
-    Playback() {
-        for (auto id : parameters) values[id].store(larc::controls[id].factory, std::memory_order_relaxed);
-    }
+    std::array<std::array<float, 2>, 2> dryHistory{};
 
-    unsigned factoryWord(unsigned id, std::uint64_t token) const noexcept {
+    std::array<float, 2> delayedDry(float left, float right, Configuration mode) noexcept {
+        const auto first = std::exchange(dryHistory[0], {left, right});
+        const auto second = std::exchange(dryHistory[1], first);
+        return mode == Configuration::Cascade ? second : first;
+    }
+#endif
+
+    unsigned editorMachine(Routing route) const noexcept {
+        if (route.mode == Configuration::Legacy) return static_cast<unsigned>(legacySelection.load());
+        return dual(route.mode) ? route.focus : 0;
+    }
+    unsigned editorMachine() const noexcept { return editorMachine(routing.load()); }
+    unsigned machineFor(unsigned id, Routing route) const noexcept {
+        if (route.mode == Configuration::Legacy && id != program) return larc::controls[id].board;
+        return editorMachine(route);
+    }
+    unsigned machineFor(unsigned id) const noexcept { return machineFor(id, routing.load()); }
+
+    unsigned factoryWord(unsigned machine, unsigned id, std::uint64_t token) const noexcept {
 #ifdef LEX480_FACTORY_REVERBS
         const auto& c = larc::controls[id];
-        if (token && c.board < boards.size() && factory::Bank::hasFader(c, token)) {
-            return factory::presets[factory::Bank::index(c.board, token)].words[c.index];
+        if (id != program && factory::Bank::hasFader(c, machine, token)) {
+            const auto position = factory::Bank::index(machine, token);
+            // The two resident programs publish the normalized LARC defaults.
+            // Their firmware records can contain larger values for the same positions.
+            if (position != c.board) return factory::presets[position].words[c.index];
         }
 #else
+        (void)machine;
         (void)token;
 #endif
         return larc::controls[id].factory;
     }
+    unsigned factoryWord(unsigned id, std::uint64_t token) const noexcept {
+        return factoryWord(machineFor(id), id, token);
+    }
 
-    std::uint64_t tokenFor(unsigned id) const noexcept {
+    std::uint64_t tokenForMachine(unsigned machine) const noexcept {
 #ifdef LEX480_FACTORY_REVERBS
-        if (id != program) return bank.desired(larc::controls[id].board);
+        return bank.desired(machine);
 #else
-        (void)id;
-#endif
+        (void)machine;
         return 0;
+#endif
     }
+    std::uint64_t tokenFor(unsigned id) const noexcept { return id == program ? 0 : tokenForMachine(machineFor(id)); }
 
-    unsigned word(unsigned id, std::uint64_t token) const noexcept {
-        const auto value = values[id].load(std::memory_order_relaxed);
-        return value >> 16 == token ? value & 0xffff : factoryWord(id, token);
+    unsigned editedWord(unsigned machine, unsigned id, std::uint64_t token) const noexcept {
+        const auto value = values[machine][id].load(std::memory_order_relaxed);
+        return (value >> 17) == token && (value & 0x1ffff) != 0
+            ? static_cast<unsigned>((value & 0x1ffff) - 1) : larc::invalid;
     }
-    unsigned word(unsigned id) const noexcept { return word(id, tokenFor(id)); }
+    unsigned word(unsigned machine, unsigned id, std::uint64_t token) const noexcept {
+        const auto edit = editedWord(machine, id, token);
+        return edit != larc::invalid ? edit : factoryWord(machine, id, token);
+    }
+    unsigned word(unsigned id, std::uint64_t token) const noexcept { return word(machineFor(id), id, token); }
+    unsigned word(unsigned id) const noexcept {
+        if (id == program) return editorMachine();
+        const auto machine = machineFor(id);
+        return word(machine, id, tokenForMachine(machine));
+    }
     unsigned publicWord(unsigned id) const noexcept {
 #ifdef LEX480_FACTORY_REVERBS
         if (id == program) {
-            const auto board = word(program);
-            return factory::Bank::index(board, bank.desired(board));
+            const auto machine = editorMachine();
+            return factory::Bank::index(machine, bank.desired(machine));
         }
 #endif
         return word(id);
     }
+
+    void resetApplied(unsigned machine) noexcept {
+        auto& board = boards[machine];
+        for (auto id : parameters) board.applied[id] = factoryWord(machine, id, board.token);
+    }
+
+    void clearAudio() noexcept {
+        for (auto& b : boards)
+            if (b.engine && !b.first) lex480_controller_clear_audio(b.engine);
+        scheduledCount = 0;
+        cascadeAuxDelay = {};
+#ifdef LEX480_EXTERNAL_ROM
+        dryHistory = {};
+#endif
+    }
+
 #ifdef LEX480_FACTORY_REVERBS
+    unsigned programDestination(unsigned position, Routing route) const noexcept {
+        return route.mode == Configuration::Legacy ? factory::presets[position].board : editorMachine(route);
+    }
+    template<typename Notify>
+    bool selectProgram(unsigned position, bool controlThread, bool resetFactory, Notify notify) {
+        if (position >= factory::presets.size()) return false;
+        const auto route = routing.load();
+        return selectProgram(position, programDestination(position, route), route.mode,
+                             controlThread, resetFactory, notify);
+    }
+    template<typename Notify>
+    bool selectProgram(unsigned position, unsigned machine, Configuration mode, bool controlThread,
+                       bool resetFactory, Notify notify) {
+        return bank.select(position, machine, mode == Configuration::Legacy ? &legacySelection : nullptr,
+                           controlThread, resetFactory, notify);
+    }
+
+    bool dryKilled(unsigned machine, Configuration mode) const noexcept {
+        return mode == Configuration::Legacy ? killDry.load() : machineDry[machine].load();
+    }
+    void setKillDry(bool enabled) noexcept {
+        const auto route = routing.load();
+        auto& control = route.mode == Configuration::Legacy ? killDry : machineDry[editorMachine(route)];
+        control.store(enabled);
+    }
+
 #if defined(LEX480_PITCH_FADERS) || defined(LEX480_DOPPLER_FADERS)
-    static bool hasLarcAction(unsigned board, std::uint64_t token) noexcept {
-        const auto family = factory::presets[factory::Bank::index(board, token)].family;
+    static bool hasLarcAction(unsigned machine, std::uint64_t token) noexcept {
+        const auto family = factory::presets[factory::Bank::index(machine, token)].family;
         return family == 0x12 || family == 0x0b;
+    }
+    bool queueAction() noexcept {
+        const auto machine = editorMachine();
+        const auto token = bank.desired(machine);
+        if (!hasLarcAction(machine, token)) return false;
+        larcActionRequest[machine].store(token, std::memory_order_release);
+        return true;
     }
 #endif
 #ifdef LEX480_PITCH_FADERS
-    static bool isPitch(unsigned board, std::uint64_t token) noexcept {
-        return board == 0 && factory::presets[factory::Bank::index(0, token)].family == 0x12;
+    static bool isPitch(unsigned machine, std::uint64_t token) noexcept {
+        return factory::presets[factory::Bank::index(machine, token)].family == 0x12;
     }
-
-    std::uint32_t pitchSteps(std::uint64_t token) const noexcept {
-        const auto display = pitchDisplay.load(std::memory_order_relaxed);
+    std::uint32_t pitchSteps(unsigned machine, std::uint64_t token) const noexcept {
+        const auto display = pitchDisplay[machine].load(std::memory_order_relaxed);
         return token && (display >> 18) == token ? display & 0x3ffff : larc::invalid;
     }
 #endif
 #endif
-    bool hasFader(unsigned id) const noexcept {
+
+    bool hasFader(unsigned machine, unsigned id) const noexcept {
         if (id >= parameters.size()) return false;
 #ifdef LEX480_FACTORY_REVERBS
-        if (id != program) {
-            const auto& c = larc::controls[id];
-            return factory::Bank::hasFader(c, bank.desired(c.board));
-        }
+        if (id != program) return factory::Bank::hasFader(larc::controls[id], machine, bank.desired(machine));
+#else
+        (void)machine;
 #endif
         return true;
     }
+    bool hasFader(unsigned id) const noexcept { return id < parameters.size() && hasFader(machineFor(id), id); }
 
     unsigned listFaders(std::array<std::uint32_t, parameters.size()>& visible) const {
-#ifdef LEX480_FACTORY_REVERBS
-        const std::array tokens{bank.desired(0), bank.desired(1)};
-        const auto end = std::copy_if(parameters.begin(), parameters.end(), visible.begin(), [&](unsigned id) {
-            const auto& c = larc::controls[id];
-            return id == program || factory::Bank::hasFader(c, tokens[c.board]);
-        });
+        const auto end = std::copy_if(parameters.begin(), parameters.end(), visible.begin(),
+                                      [&](unsigned id) { return hasFader(id); });
         return static_cast<unsigned>(end-visible.begin()) * sizeof(std::uint32_t);
-#else
-        visible = parameters;
-        return sizeof(parameters);
-#endif
     }
-    void setWord(unsigned id, unsigned value, std::uint64_t token) noexcept {
-        const auto tagged = (token << 16) | value;
-        auto prior = values[id].load(std::memory_order_relaxed);
-        // A scheduled edit for a retired board cannot replace an edit for
-        // the newer preset while its property setter is publishing it.
-        while ((prior >> 16) <= token && !values[id].compare_exchange_weak(prior, tagged, std::memory_order_relaxed)) {}
+
+    void setWord(unsigned machine, unsigned id, unsigned value, std::uint64_t token) noexcept {
+        const auto tagged = (token << 17) | (value + 1);
+        auto& control = values[machine][id];
+        auto prior = control.load(std::memory_order_relaxed);
+        // Keep writes for an adopted preset ahead of automation for a replaced preset.
+        while ((prior >> 17) <= token && !control.compare_exchange_weak(prior, tagged, std::memory_order_relaxed)) {}
     }
 };
 
-
 template<typename Unit>
-unsigned parameterWord(const Unit& unit, unsigned id, float value) noexcept {
+unsigned parameterWord(const Unit& unit, unsigned machine, unsigned id, float value) noexcept {
 #ifdef LEX480_FACTORY_REVERBS
     if (id == program) {
         return value >= 0 && value < factory::presets.size() && value == std::floor(value) &&
@@ -156,65 +237,84 @@ unsigned parameterWord(const Unit& unit, unsigned id, float value) noexcept {
     }
     const auto& control = larc::controls[id];
     if (control.factoryOnlyLabel && value == larc::auValue(id, control.factoryOnlyWord) &&
-        unit.factoryWord(id, unit.tokenFor(id)) == control.factoryOnlyWord)
+        unit.factoryWord(machine, id, unit.tokenForMachine(machine)) == control.factoryOnlyWord)
         return control.factoryOnlyWord;
 #else
     (void)unit;
+    (void)machine;
 #endif
     return larc::parameterWord(id, value);
 }
 
 template<typename Unit>
-larc::DisplayContext displayContext(const Unit& unit) noexcept {
-    larc::DisplayContext context{unit.word(larc::dco), unit.word(larc::master)};
+unsigned parameterWord(const Unit& unit, unsigned id, float value) noexcept {
+    return parameterWord(unit, unit.machineFor(id), id, value);
+}
+
+template<typename Unit>
+larc::DisplayContext machineDisplayContext(const Unit& unit, unsigned machine) noexcept {
+    const auto desired = unit.tokenForMachine(machine);
+    const auto word = [&](unsigned id) { return unit.word(machine, id, desired); };
+    larc::DisplayContext context{word(larc::dco), word(larc::master)};
 #ifdef LEX480_HALL_SIZE_CONTROL
     static_assert(larc::controls[45].board == 0 && larc::controls[45].index == 0);
-    context.sizeWord = unit.word(45);
+    context.sizeWord = word(45);
 #endif
 #ifdef LEX480_EXTENDED_REVERBS
-    const auto token = unit.bank.desired(0);
-    const auto& preset = factory::presets[factory::Bank::index(0, token)];
+    const auto token = desired;
+    const auto& preset = factory::presets[factory::Bank::index(machine, token)];
     if (preset.family == 0x67) {
-        context.randomSize = unit.word(larc::randomSizeID, token);
-        context.randomMode = unit.word(larc::randomModeID, token);
+        context.randomSize = word(larc::randomSizeID);
+        context.randomMode = word(larc::randomModeID);
     } else if (preset.family == 0x68) {
-        context.ambienceSize = unit.word(larc::ambienceSizeID, token);
+        context.ambienceSize = word(larc::ambienceSizeID);
     }
 #endif
 #ifdef LEX480_PITCH_FADERS
-    const auto pitchToken = unit.bank.desired(0);
-    if (Unit::isPitch(0, pitchToken)) {
+    const auto pitchToken = desired;
+    if (Unit::isPitch(machine, pitchToken)) {
         for (unsigned i = 0; i < std::size(larc::pitchIDs); ++i)
-            context.pitchWords[i] = unit.word(larc::pitchIDs[i], pitchToken);
-        context.pitchSteps = unit.pitchSteps(pitchToken);
+            context.pitchWords[i] = word(larc::pitchIDs[i]);
+        context.pitchSteps = unit.pitchSteps(machine, pitchToken);
     }
 #endif
 #ifdef LEX480_DOPPLER_FADERS
-    const auto dopplerToken = unit.bank.desired(0);
-    if (factory::presets[factory::Bank::index(0, dopplerToken)].family == 0x0b) {
-        context.dopplerSpeed = unit.word(larc::dopplerSpeedID, dopplerToken);
-        context.dopplerTime = unit.word(larc::dopplerTimeID, dopplerToken);
+    const auto dopplerToken = desired;
+    if (factory::presets[factory::Bank::index(machine, dopplerToken)].family == 0x0b) {
+        context.dopplerSpeed = word(larc::dopplerSpeedID);
+        context.dopplerTime = word(larc::dopplerTimeID);
     }
 #endif
 #ifdef LEX480_MASTERING_LEVELS
-    const auto masteringToken = unit.bank.desired(0);
-    const auto levels = larc::masteringLevel(factory::presets[factory::Bank::index(0, masteringToken)].family);
+    const auto masteringToken = desired;
+    const auto levels = larc::masteringLevel(factory::presets[factory::Bank::index(machine, masteringToken)].family);
     if (levels.coarse != larc::invalid) {
-        context.masteringCoarse = unit.word(levels.coarse, masteringToken);
-        context.masteringFine = unit.word(levels.fine, masteringToken);
+        context.masteringCoarse = word(levels.coarse);
+        context.masteringFine = word(levels.fine);
     }
 #endif
     return context;
 }
 
 template<typename Unit>
-double tailSeconds(const Unit& unit) noexcept {
+larc::DisplayContext displayContext(const Unit& unit) noexcept {
+    if (unit.routing.load().mode != Configuration::Legacy) return machineDisplayContext(unit, unit.editorMachine());
+    auto context = machineDisplayContext(unit, 0);
+    context.delayMaster = unit.word(larc::master);
+    return context;
+}
+
+template<typename Unit>
+double machineTailSeconds(const Unit& unit, unsigned machine) noexcept {
     double seconds = 8;
 #ifdef LEX480_FACTORY_REVERBS
-    if (unit.word(program) == 0) {
-        const auto context = displayContext(unit);
-        const auto token = unit.bank.desired(0);
-        const auto family = factory::presets[factory::Bank::index(0, token)].family;
+    {
+        const auto context = machineDisplayContext(unit, machine);
+        const auto token = unit.tokenForMachine(machine);
+        const auto word = [&](unsigned id) { return unit.word(machine, id, token); };
+        const auto& preset = factory::presets[factory::Bank::index(machine, token)];
+        const auto family = preset.family;
+        if (preset.board == 1) return seconds;
 #ifdef LEX480_DOPPLER_FADERS
         if (family == 0x0b) {
             const auto time = larc::dopplerTimeTenths(context.dopplerSpeed, context.dopplerTime);
@@ -224,31 +324,40 @@ double tailSeconds(const Unit& unit) noexcept {
 #endif
 #ifdef LEX480_EXTENDED_REVERBS
         if (family == 0x67) {
-            const auto rt = unit.word(larc::randomRtID, token);
+            const auto rt = word(larc::randomRtID);
             if (rt == 64) return std::numeric_limits<double>::infinity();
             const auto midSeconds = context.randomMode < 10 ? larc::randomRtReverbSeconds[context.randomSize][rt] :
                                                              larc::randomRtEffectsSeconds[rt];
-            seconds = std::max(seconds, 1.1 + 2.0 * midSeconds * std::max(1.0f, larc::bassRatio[unit.word(larc::randomBassID, token)]));
+            seconds = std::max(seconds, 1.1 + 2.0 * midSeconds * std::max(1.0f, larc::bassRatio[word(larc::randomBassID)]));
             return seconds;
         }
         if (family == 0x68) {
-            const auto rt = unit.word(larc::ambienceRtID, token);
+            const auto rt = word(larc::ambienceRtID);
             seconds = std::max(seconds, 1.1 + 2.0 * larc::ambienceRtReverbSeconds[context.ambienceSize][rt]);
             return seconds;
         }
 #endif
         if (family != 0) return seconds;
-        const auto rt = unit.word(larc::rtMid);
+        const auto rt = word(larc::rtMid);
         const auto midSeconds = context.decayMode < 10 ? larc::reverbSeconds[context.sizeWord][rt] :
                                                         larc::effectsSeconds[rt];
         // Two nominal 60 dB decay times cover the 18-bit audio floor.
         // Allow the slower band and the pre-delay/early-reflection path.
-        seconds = std::max(seconds, 1.1 + 2.0 * midSeconds * std::max(1.0f, larc::bassRatio[unit.word(14)]));
+        seconds = std::max(seconds, 1.1 + 2.0 * midSeconds * std::max(1.0f, larc::bassRatio[word(14)]));
     }
 #else
     (void)unit;
+    (void)machine;
 #endif
     return seconds;
+}
+
+template<typename Unit>
+double tailSeconds(const Unit& unit) noexcept {
+    const auto mode = unit.routing.load().mode;
+    if (!dual(mode)) return machineTailSeconds(unit, unit.editorMachine());
+    const auto a = machineTailSeconds(unit, 0), b = machineTailSeconds(unit, 1);
+    return mode == Configuration::Cascade ? a + b : std::max(a, b);
 }
 
 inline std::uint32_t pcm(float sample) noexcept {
@@ -264,116 +373,160 @@ void adoptPrograms(Unit& unit) noexcept {
         auto& board = unit.boards[i];
         if (unit.bank.adopt(i, board.engine, board.token)) {
             board.first = true;
-            for (auto id : parameters)
-                if (larc::controls[id].board == i) unit.applied[id] = unit.factoryWord(id, board.token);
+            unit.resetApplied(i);
         }
     }
 }
 #endif
 
+using Settings = std::array<unsigned, parameters.size()>;
+
 template<typename Unit>
-bool renderAudio(Unit& unit, unsigned frames) {
-    std::array<unsigned, parameters.size()> settings;
-    const auto renderToken = [&](unsigned id) -> std::uint64_t {
-        return id == program ? 0 : unit.boards[larc::controls[id].board].token;
-    };
-    for (const auto id : parameters) {
-        const auto token = renderToken(id);
-        settings[id] = token == unit.tokenFor(id) ? unit.word(id, token) : unit.applied[id];
+bool renderMachine(Unit& unit, unsigned machine, Configuration mode, const Settings& settings,
+                   const std::uint32_t* input, std::int32_t* out, unsigned count) {
+    auto& board = unit.boards[machine];
+    std::array<Lex480Edit, maxEdits> edits;
+    unsigned editCount = 0;
+#ifdef LEX480_FACTORY_REVERBS
+    const bool killDry = unit.dryKilled(machine, mode);
+#else
+    (void)mode;
+#endif
+    const unsigned capacity = std::min(maxEdits, lex480_controller_edit_space(board.engine));
+    for (auto id : parameters) {
+        if (id == program || editCount == capacity) continue;
+        const auto& c = larc::controls[id];
+#ifdef LEX480_FACTORY_REVERBS
+        if (!factory::Bank::hasFader(c, machine, board.token)) continue;
+#else
+        if (c.board != machine) continue;
+#endif
+        auto value = settings[id];
+#ifdef LEX480_FACTORY_REVERBS
+        if (killDry) {
+            if (larc::wetDryMix(c)) value = c.last;
+            if (c.board == 1 && c.index <= 1) value = 0;
+        }
+#endif
+        if (value != board.applied[id]) {
+            edits[editCount++] = {0, c.index, value};
+            board.applied[id] = value;
+        }
     }
+#if defined(LEX480_PITCH_FADERS) || defined(LEX480_DOPPLER_FADERS)
+    auto& action = unit.larcActionRequest[machine];
+    if (auto request = action.load(std::memory_order_acquire)) {
+        if (request != unit.tokenForMachine(machine)) {
+            action.compare_exchange_strong(request, 0, std::memory_order_relaxed);
+        } else if (Unit::hasLarcAction(machine, board.token) && request == board.token && editCount < capacity &&
+                   action.compare_exchange_strong(request, 0, std::memory_order_relaxed)) {
+            edits[editCount++] = {0, lex480LarcActionEdit, 1};
+        }
+    }
+#endif
+    const unsigned latency = board.first ? 1 : 0;
+    if (board.first) out[0] = out[1] = 0;
+    const auto written = lex480_controller_render(board.engine, input, out + 2 * latency, count,
+                                                  edits.data(), editCount, nullptr);
+    if (written != static_cast<int>(count - latency)) return false;
+#ifdef LEX480_PITCH_FADERS
+    if (Unit::isPitch(machine, board.token)) {
+        const auto steps = lex480_controller_pitch_readout(board.engine);
+        unit.pitchDisplay[machine].store((board.token << 18) | steps, std::memory_order_relaxed);
+    }
+#endif
+    board.first = false;
+    return true;
+}
+
+template<typename Unit>
+bool renderMachines(Unit& unit, Configuration mode, const std::array<Settings, 2>& settings,
+                    unsigned offset, unsigned count) {
+    const auto* input = unit.pcmIn.data() + 2 * offset;
+    auto* main = unit.pcmOut.data() + 2 * offset;
+    auto* aux = unit.pcmAux.data() + 2 * offset;
+    if (!dual(mode)) {
+        if (!renderMachine(unit, unit.active, mode, settings[unit.active], input, main, count)) return false;
+        std::copy_n(main, 2 * count, aux);
+        return true;
+    }
+
+    auto* routed = unit.routedIn.data();
+    const auto monoInput = [&](unsigned channel) {
+        for (unsigned i = 0; i < count; ++i) routed[2*i] = routed[2*i+1] = input[2*i+channel];
+        return routed;
+    };
+    const bool mono = mode == Configuration::MonoSplit;
+    const bool cascade = mode == Configuration::Cascade;
+    if (!renderMachine(unit, 0, mode, settings[0], mono ? monoInput(0) : input, cascade ? aux : main, count))
+        return false;
+    if (cascade) {
+        // Keep the transfer at the engine's 18-bit PCM boundary, with no second host conversion.
+        for (unsigned i = 0; i < 2 * count; ++i) routed[i] = static_cast<std::uint32_t>(aux[i]) & 0x3ffff;
+        if (!renderMachine(unit, 1, mode, settings[1], routed, main, count)) return false;
+        // The host compensates both outputs with one latency value.
+        for (unsigned i = 0; i < count; ++i) {
+            std::swap(aux[2*i], unit.cascadeAuxDelay[0]);
+            std::swap(aux[2*i+1], unit.cascadeAuxDelay[1]);
+        }
+        return true;
+    }
+    return renderMachine(unit, 1, mode, settings[1], mono ? monoInput(1) : input, aux, count);
+}
+
+template<typename Unit>
+bool renderAudio(Unit& unit, unsigned frames, Configuration mode) {
+    std::array<Settings, 2> settings{};
+    for (unsigned b = 0; b < unit.boards.size(); ++b) {
+        const auto& board = unit.boards[b];
+        const bool current = board.token == unit.tokenForMachine(b);
+        for (auto id : parameters)
+            if (id != program) settings[b][id] = current ? unit.word(b, id, board.token) : board.applied[id];
+    }
+    if (mode != unit.renderedMode) {
+        unit.cascadeAuxDelay = {};
+        unit.renderedMode = mode;
+    }
+    unsigned selected = static_cast<unsigned>(unit.legacySelection.load());
     unsigned next = 0, offset = 0;
     while (offset < frames) {
         while (next < unit.scheduledCount && unit.scheduled[next].offset == offset) {
             const auto& edit = unit.scheduled[next++];
+            const auto machine = edit.machine;
 #ifdef LEX480_FACTORY_REVERBS
             if (edit.parameter == program) {
-                const auto group = factory::presets[edit.value].board;
-                const auto before = unit.bank.desired(group);
-                unit.bank.select(edit.value, unit.values[program], false, false, [&unit] { unit.host.notify(); });
-                settings[program] = group;
-                const auto after = unit.bank.desired(group);
-                // Later faders in this scheduled sequence target the new
-                // preset, including edits that land before its first block.
+                const auto before = unit.bank.desired(machine);
+                unit.selectProgram(edit.value, machine, mode, false, false, [&unit] { unit.host.notify(); });
+                if (mode == Configuration::Legacy) selected = machine;
+                const auto after = unit.bank.desired(machine);
                 if (before != after) {
                     for (unsigned j = next; j < unit.scheduledCount; ++j) {
                         auto& later = unit.scheduled[j];
-                        if (later.parameter == program && factory::presets[later.value].board == group) break;
-                        if (larc::controls[later.parameter].board == group && later.token == before)
-                            later.token = after;
+                        if (later.machine != machine) continue;
+                        if (later.parameter == program) break;
+                        if (later.token == before) later.token = after;
                     }
                 }
                 continue;
             }
 #endif
-            if (edit.token != unit.tokenFor(edit.parameter) || !unit.hasFader(edit.parameter)) continue;
-            unit.setWord(edit.parameter, edit.value, edit.token);
-            if (edit.token == renderToken(edit.parameter)) settings[edit.parameter] = edit.value;
+            if (edit.token != unit.tokenForMachine(machine) || !unit.hasFader(machine, edit.parameter)) continue;
+            unit.setWord(machine, edit.parameter, edit.value, edit.token);
+            if (edit.token == unit.boards[machine].token) settings[machine][edit.parameter] = edit.value;
         }
-        const auto nextBoard = settings[program];
-        if (unit.active != nextBoard
-#ifdef LEX480_FACTORY_REVERBS
-            && unit.boards[nextBoard].token == unit.bank.desired(nextBoard)
-#endif
-        ) {
-            auto& outgoing = unit.boards[unit.active];
-            if (!outgoing.first) lex480_controller_clear_audio(outgoing.engine);
-            unit.active = nextBoard;
-        }
-        auto& board = unit.boards[unit.active];
-        std::array<Lex480Edit, maxEdits> edits;
-        unsigned editCount = 0;
-        const unsigned capacity = std::min(maxEdits, lex480_controller_edit_space(board.engine));
-#ifdef LEX480_FACTORY_REVERBS
-        const bool killDry = unit.killDry.load(std::memory_order_relaxed);
-#endif
-        for (auto id : parameters) {
-            const auto& c = larc::controls[id];
-            if (c.board != unit.active || editCount == capacity) continue;
-            auto value = settings[id];
-#ifdef LEX480_FACTORY_REVERBS
-            // Override by sending the native MIX word or the two native DRY
-            // levels. The AU faders retain the user's requested values.
-            if (killDry) {
-                if (larc::wetDryMix(c)) value = c.last;
-                if (c.board == 1 && c.index <= 1) value = 0;
-            }
-#endif
-            if (value != unit.applied[id]) {
-#ifdef LEX480_FACTORY_REVERBS
-                if (!factory::Bank::hasFader(c, board.token)) continue;
-#endif
-                edits[editCount++] = {0, c.index, value};
-                unit.applied[id] = value;
+        if (!dual(mode)) {
+            const auto machine = mode == Configuration::Legacy ? selected : 0;
+            if (unit.active != machine && unit.boards[machine].token == unit.tokenForMachine(machine)) {
+                if (mode == Configuration::Legacy && !unit.boards[unit.active].first)
+                    lex480_controller_clear_audio(unit.boards[unit.active].engine);
+                unit.active = machine;
             }
         }
-#if defined(LEX480_PITCH_FADERS) || defined(LEX480_DOPPLER_FADERS)
-        if (auto request = unit.larcActionRequest.load(std::memory_order_acquire)) {
-            if (request != unit.bank.desired(0) || nextBoard != 0) {
-                unit.larcActionRequest.compare_exchange_strong(request, 0, std::memory_order_relaxed);
-            } else if (Unit::hasLarcAction(unit.active, board.token) && request == board.token && editCount < capacity &&
-                       unit.larcActionRequest.compare_exchange_strong(request, 0, std::memory_order_relaxed)) {
-                edits[editCount++] = {0, lex480LarcActionEdit, 1};
-            }
-        }
-#endif
         const unsigned end = next < unit.scheduledCount ? std::min(frames, unit.scheduled[next].offset) : frames;
-        const unsigned count = end - offset;
-        const unsigned latency = board.first ? 1 : 0;
-        auto* out = unit.pcmOut.data() + 2 * offset;
-        if (board.first) out[0] = out[1] = 0;
-        const auto written = lex480_controller_render(board.engine, unit.pcmIn.data() + 2 * offset,
-            out + 2 * latency, count, edits.data(), editCount, nullptr);
-        if (written != static_cast<int>(count - latency)) {
+        if (!renderMachines(unit, mode, settings, offset, end - offset)) {
             unit.scheduledCount = 0;
             return false;
         }
-#ifdef LEX480_PITCH_FADERS
-        if (Unit::isPitch(unit.active, board.token)) {
-            const auto steps = lex480_controller_pitch_readout(board.engine);
-            unit.pitchDisplay.store((board.token << 18) | steps, std::memory_order_relaxed);
-        }
-#endif
-        board.first = false;
         offset = end;
     }
     // A host may pull a shorter slice than MaximumFramesPerSlice.
@@ -384,6 +537,13 @@ bool renderAudio(Unit& unit, unsigned frames) {
     }
     unit.scheduledCount -= next;
     return true;
+}
+
+inline float monitorSample(std::int32_t main, std::int32_t aux, Routing route, bool hasAuxBus) noexcept {
+    if (hasAuxBus) return main / pcmScale;
+    if (route.monitor == Monitor::Aux) return aux / pcmScale;
+    if (route.monitor == Monitor::Mix && split(route.mode)) return (main + aux) / (2 * pcmScale);
+    return main / pcmScale;
 }
 
 } // namespace lex480::playback

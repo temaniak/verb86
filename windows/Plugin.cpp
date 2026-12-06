@@ -1,4 +1,4 @@
-#include "factory_playback.hpp"
+#include "factory_session.hpp"
 #include "larc_editor.hpp"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <filesystem>
@@ -6,7 +6,7 @@
 namespace {
 namespace fw = lex480::playback;
 constexpr unsigned killID = larc::controls.size(), actionID = killID + 1;
-constexpr int stateVersion = 0x56423831;
+constexpr int legacyStateVersion = 0x56423831;
 class Processor;
 
 class Parameter final : public juce::AudioProcessorParameterWithID {
@@ -52,7 +52,8 @@ using Playback = fw::Playback<HostHooks>;
 class Processor final : public juce::AudioProcessor, private lex480::EditorBackend, private juce::AsyncUpdater {
 public:
     Processor() : AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
-                                                 .withOutput("Output", juce::AudioChannelSet::stereo(), true)) {
+                                                 .withOutput("Main", juce::AudioChannelSet::stereo(), true)
+                                                 .withOutput("Aux", juce::AudioChannelSet::stereo(), false)) {
         // VST3 ParamID equals the numeric AU ID. Bypass and the host's program-list
         // parameter are appended by JUCE after the native controls and LARC actions.
         for (unsigned id = 0; id <= actionID; ++id) addParameter(new Parameter(*this, id));
@@ -79,7 +80,8 @@ public:
     void changeProgramName(int, const juce::String&) override {}
     bool isBusesLayoutSupported(const BusesLayout& l) const override {
         return l.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
-            && l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+            && l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo()
+            && (l.getChannelSet(false, 1).isDisabled() || l.getChannelSet(false, 1) == juce::AudioChannelSet::stereo());
     }
     void prepareToPlay(double rate, int) override {
         releaseResources();
@@ -92,8 +94,10 @@ public:
                 releaseResources();
                 return;
             }
-            for (auto id : larc::parameters) unit.applied[id] = unit.factoryWord(id, unit.tokenFor(id));
-            unit.active = unit.word(larc::program);
+            for (unsigned m = 0; m < unit.boards.size(); ++m) unit.resetApplied(m);
+            unit.active = unit.routing.load().mode == lex480::Configuration::Legacy
+                        ? static_cast<unsigned>(unit.legacySelection.load()) : 0;
+            setLatencySamples(static_cast<int>(lex480::latency(unit.routing.load().mode)));
             triggerAsyncUpdate();
         } catch (const std::exception&) {
             releaseResources();
@@ -105,30 +109,30 @@ public:
             lex480_controller_destroy(b.engine);
             b = {};
         }
-        unit.scheduledCount = 0;
-        unit.dryHistory = {};
-        unit.pitchDisplay.store(0);
-        unit.larcActionRequest.store(0);
+        unit.clearAudio();
+        for (auto& display : unit.pitchDisplay) display.store(0);
+        for (auto& request : unit.larcActionRequest) request.store(0);
     }
-    void reset() override {
-        auto& b = unit.boards[unit.active];
-        if (b.engine && !b.first) lex480_controller_clear_audio(b.engine);
-        unit.scheduledCount = 0;
-        unit.dryHistory = {};
-    }
+    void reset() override { unit.clearAudio(); }
 
     void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override {
-        if (audio.getNumChannels() != 2 || !unit.bank.started()) { audio.clear(); return; }
-        auto* left = audio.getWritePointer(0);
-        auto* right = audio.getWritePointer(1);
+        if (!unit.bank.started()) { audio.clear(); return; }
+        auto main = getBusBuffer(audio, false, 0);
+        auto aux = getBusBuffer(audio, false, 1);
+        const bool hasAux = aux.getNumChannels() == 2;
+        auto* left = main.getWritePointer(0);
+        auto* right = main.getWritePointer(1);
+        auto* auxL = hasAux ? aux.getWritePointer(0) : nullptr;
+        auto* auxR = hasAux ? aux.getWritePointer(1) : nullptr;
+        const auto route = unit.routing.load();
         for (int begin = 0; begin < audio.getNumSamples(); begin += fw::maxFrames) {
             const unsigned count = std::min<int>(audio.getNumSamples() - begin, fw::maxFrames);
             fw::adoptPrograms(unit);
             if (!unit.boards[0].engine || !unit.boards[1].engine) {
                 for (unsigned i = 0; i < count; ++i) {
-                    const auto saved = unit.dryHistory;
-                    unit.dryHistory = {left[begin+i], right[begin+i]};
+                    const auto saved = unit.delayedDry(left[begin+i], right[begin+i], route.mode);
                     left[begin+i] = saved[0]; right[begin+i] = saved[1];
+                    if (hasAux) { auxL[begin+i] = saved[0]; auxR[begin+i] = saved[1]; }
                 }
                 continue;
             }
@@ -136,62 +140,53 @@ public:
                 unit.pcmIn[2*i] = fw::pcm(left[begin+i]);
                 unit.pcmIn[2*i+1] = fw::pcm(right[begin+i]);
             }
-            if (!fw::renderAudio(unit, count)) {
+            if (!fw::renderAudio(unit, count, route.mode)) {
                 audio.clear(begin, audio.getNumSamples() - begin);
                 return;
             }
             for (unsigned i = 0; i < count; ++i) {
-                left[begin+i] = unit.pcmOut[2*i] / fw::pcmScale;
-                right[begin+i] = unit.pcmOut[2*i+1] / fw::pcmScale;
+                left[begin+i] = fw::monitorSample(unit.pcmOut[2*i], unit.pcmAux[2*i], route, hasAux);
+                right[begin+i] = fw::monitorSample(unit.pcmOut[2*i+1], unit.pcmAux[2*i+1], route, hasAux);
+                if (hasAux) { auxL[begin+i] = unit.pcmAux[2*i] / fw::pcmScale; auxR[begin+i] = unit.pcmAux[2*i+1] / fw::pcmScale; }
             }
         }
     }
 
     void getStateInformation(juce::MemoryBlock& block) override {
-        block.reset();
-        juce::MemoryOutputStream s(block, false);
-        s.writeInt(stateVersion);
-        const auto board = unit.word(larc::program);
-        const std::array tokens{unit.bank.desired(0), unit.bank.desired(1)};
-        s.writeInt(board);
-        for (unsigned b = 0; b < tokens.size(); ++b) s.writeInt(factory::Bank::index(b, tokens[b]));
-        s.writeBool(unit.killDry.load());
-        for (unsigned id = 0; id < larc::controls.size(); ++id)
-            s.writeInt(id == larc::program ? 0 : unit.word(id, tokens[larc::controls[id].board]));
+        const auto state = fw::saveSession(unit);
+        block.replaceAll(&state, sizeof(state));
     }
     void setStateInformation(const void* data, int bytes) override {
         if (!data || bytes < 4) return;
-        juce::MemoryInputStream s(data, static_cast<size_t>(bytes), false);
-        const auto version = s.readInt();
-        if (bytes == 4 && (version == 0 || version == 1)) { setCurrentProgram(version); return; }
-        if (version != stateVersion || static_cast<size_t>(bytes) != 17 + 4*larc::controls.size()) return;
-        const auto active = s.readInt();
-        const std::array positions{s.readInt(), s.readInt()};
-        if (!juce::isPositiveAndBelow(active, 2)) return;
-        for (unsigned b = 0; b < positions.size(); ++b)
-            if (!juce::isPositiveAndBelow(positions[b], getNumPrograms()) || factory::presets[positions[b]].board != b) return;
-        const bool killed = s.readBool();
-        std::array<unsigned, larc::controls.size()> words{};
-        for (unsigned id = 0; id < words.size(); ++id) {
-            const auto& c = larc::controls[id];
-            const auto w = static_cast<unsigned>(s.readInt());
-            if (id != larc::program && w > c.last &&
-                (w != c.factoryOnlyWord || factory::presets[positions[c.board]].words[c.index] != w)) return;
-            words[id] = w;
+        fw::Session state;
+        if (static_cast<size_t>(bytes) == sizeof(state)) {
+            std::memcpy(&state, data, sizeof(state));
+        } else {
+            juce::MemoryInputStream stream(data, static_cast<size_t>(bytes), false);
+            const auto version = stream.readInt();
+            if (bytes == 4 && (version == 0 || version == 1)) {
+                unit.routing.store(lex480::Routing{});
+                setCurrentProgram(version);
+                triggerAsyncUpdate();
+                return;
+            }
+            if (version != legacyStateVersion || static_cast<size_t>(bytes) != 17 + 4*larc::controls.size()) return;
+            state.legacySelection = static_cast<std::uint32_t>(stream.readInt());
+            for (auto& position : state.positions) position = static_cast<std::uint32_t>(stream.readInt());
+            state.dryFlags = stream.readBool();
+            for (auto& machine : state.words) machine.fill(larc::invalid);
+            for (unsigned id = 0; id < larc::controls.size(); ++id) {
+                const auto word = static_cast<std::uint32_t>(stream.readInt());
+                if (id == larc::program) continue;
+                const auto& c = larc::controls[id];
+                const auto position = state.positions[c.board];
+                if (position >= factory::presets.size()) return;
+                const auto nativeDefault = factory::presets[position].words[c.index];
+                if (word != nativeDefault && (position != c.board || word != c.factory))
+                    state.words[c.board][id] = word;
+            }
         }
-        for (const int b : {1-active, active}) {
-            // An old state can name a withdrawn preset on either board.
-            // Keep that board's current program and its own parameter values.
-            const auto position = factory::available(factory::presets[positions[b]])
-                                ? static_cast<unsigned>(positions[b]) : factory::Bank::index(b, unit.bank.desired(b));
-            select(position, false, false);
-        }
-        for (unsigned id = 0; id < words.size(); ++id) {
-            if (id == larc::program || !unit.hasFader(id)) continue;
-            if (factory::available(factory::presets[positions[larc::controls[id].board]]))
-                unit.setWord(id, words[id], unit.tokenFor(id));
-        }
-        unit.killDry.store(killed);
+        if (fw::restoreSession(unit, state)) triggerAsyncUpdate();
     }
 
 private:
@@ -199,10 +194,11 @@ private:
     Playback unit;
 
     bool select(unsigned i, bool controlThread, bool factoryReset) {
-        return unit.bank.select(i, unit.values[larc::program], controlThread, factoryReset,
+        return unit.selectProgram(i, controlThread, factoryReset,
                                 [this] { triggerAsyncUpdate(); });
     }
     void handleAsyncUpdate() override {
+        setLatencySamples(static_cast<int>(lex480::latency(unit.routing.load().mode)));
         for (auto id : larc::parameters) {
             if (!unit.hasFader(id)) continue;
             auto* p = getParameters()[static_cast<int>(id)];
@@ -233,31 +229,30 @@ private:
         if (!std::isfinite(value)) return;
         const auto w = raw(id, value);
         if (id == larc::program) { setCurrentProgram(w); return; }
-        if (id == killID) { unit.killDry.store(w != 0); return; }
+        if (id == killID) { unit.setKillDry(w != 0); return; }
         if (id == actionID) { if (w) queueAction(); return; }
-        if (!unit.hasFader(id)) return;
-        const auto token = unit.tokenFor(id);
-        if (w <= larc::controls[id].last || w == unit.factoryWord(id, token)) unit.setWord(id, w, token);
+        const auto machine = unit.machineFor(id);
+        const auto token = unit.tokenForMachine(machine);
+        if (!unit.hasFader(machine, id)) return;
+        if (w <= larc::controls[id].last || w == unit.factoryWord(machine, id, token))
+            unit.setWord(machine, id, w, token);
     }
-    void queueAction() {
-        const auto b = unit.word(larc::program);
-        const auto token = unit.bank.desired(b);
-        if (Playback::hasLarcAction(b, token)) unit.larcActionRequest.store(token, std::memory_order_release);
-    }
+    void queueAction() { unit.queueAction(); }
     bool read(lex480::EditorState& snapshot) const override {
         snapshot = {};
-        const auto b = unit.word(larc::program);
-        snapshot.token = unit.bank.desired(b);
-        snapshot.preset = factory::presets[factory::Bank::index(b, snapshot.token)].identity.number;
+        snapshot.route = unit.routing.load();
+        snapshot.separateAux = getChannelCountOfBus(false, 1) == 2;
+        const auto machine = unit.editorMachine(snapshot.route);
+        snapshot.machine = static_cast<std::uint8_t>(machine);
+        snapshot.token = unit.bank.desired(machine);
+        snapshot.preset = factory::presets[factory::Bank::index(machine, snapshot.token)].identity.number;
         snapshot.romStatus = static_cast<unsigned>(unit.bank.romStatus());
         snapshot.romReady = unit.bank.romReady();
-        snapshot.killDry = unit.killDry.load();
-        if (Playback::isPitch(b, snapshot.token)) snapshot.pitchSteps = unit.pitchSteps(snapshot.token);
-        for (auto id : larc::parameters) {
-            const auto& c = larc::controls[id];
-            if (c.board == b && factory::Bank::hasFader(c, snapshot.token))
-                snapshot.words[id] = static_cast<std::uint16_t>(unit.word(id, snapshot.token));
-        }
+        snapshot.killDry = unit.dryKilled(machine, snapshot.route.mode);
+        if (Playback::isPitch(machine, snapshot.token)) snapshot.pitchSteps = unit.pitchSteps(machine, snapshot.token);
+        for (auto id : larc::parameters)
+            if (factory::Bank::hasFader(larc::controls[id], machine, snapshot.token))
+                snapshot.words[id] = static_cast<std::uint16_t>(unit.word(machine, id, snapshot.token));
         return true;
     }
     bool preset(std::int32_t number) override {
@@ -288,6 +283,11 @@ private:
     }
     void killDry(bool enabled) override { publish(killID, enabled ? 1.0f : 0.0f); }
     void action() override { publish(actionID, 1.0f); publish(actionID, 0.0f); }
+    void setRouting(lex480::Routing route) override {
+        if (!route.valid()) return;
+        unit.routing.store(route);
+        triggerAsyncUpdate();
+    }
     juce::String romSource() const override { return juce::String::fromUTF8(lex480::rom::selectedPath().c_str()); }
     void chooseRom(const juce::String& s) override { unit.bank.requestRom(s.toStdString()); }
 };
@@ -298,7 +298,11 @@ Parameter::Parameter(Processor& p, unsigned index)
       processor(p), id(index) {}
 float Parameter::getValue() const {
     if (id == actionID) return 0;
-    if (id == killID) return processor.unit.killDry.load() ? 1.0f : 0.0f;
+    if (id == killID) {
+        const auto& unit = processor.unit;
+        const auto route = unit.routing.load();
+        return unit.dryKilled(unit.editorMachine(route), route.mode) ? 1.0f : 0.0f;
+    }
     return processor.normalized(id, processor.unit.publicWord(id));
 }
 void Parameter::setValue(float v) { processor.setNormalized(id, v); }

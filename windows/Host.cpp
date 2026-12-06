@@ -1,3 +1,4 @@
+#include "../native/machine_routing.hpp"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <algorithm>
 #include <chrono>
@@ -128,6 +129,103 @@ void render(juce::AudioPluginInstance& p, int index, const char* input, const ch
             "Could not write VST3 output");
 }
 
+// Set only the routing field of our plug-in's own saved VST3 component state.
+juce::MemoryBlock withRouting(const juce::MemoryBlock& original, lex480::Routing route) {
+    auto state = juce::AudioProcessor::getXmlFromBinary(original.getData(), static_cast<int>(original.getSize()));
+    require(state && state->hasTagName("VST3PluginState"), "Invalid VST3 wrapper state");
+    auto* component = state->getChildByName("IComponent");
+    juce::MemoryBlock payload;
+    require(component && payload.fromBase64Encoding(component->getAllSubText()) && payload.getSize() >= 24,
+            "Missing verb86 component state");
+    auto* bytes = static_cast<std::uint8_t*>(payload.getData());
+    require(juce::ByteOrder::littleEndianInt(bytes) == 0x56423832, "Unexpected verb86 component state version");
+    std::memcpy(bytes + sizeof(std::uint32_t), &route, sizeof(route));
+    component->deleteAllChildElements();
+    component->addTextElement(payload.toBase64Encoding());
+    juce::MemoryBlock changed;
+    juce::AudioProcessor::copyXmlToBinary(*state, changed);
+    return changed;
+}
+
+void dualMachines(juce::AudioPluginInstance& p) {
+    using lex480::Configuration;
+    constexpr int block = 128, frames = 48000;
+    using Signal = std::vector<float>;
+    struct Output { Signal main, aux; };
+    Signal input(2 * frames);
+    input[2*512] = .25f;
+    input[2*2048+1] = -.1875f;
+    input[2*18176] = -.25f;
+
+    p.prepareToPlay(rate, block);
+    juce::MemoryBlock original;
+    p.getStateInformation(original);
+    p.releaseResources();
+    const auto setState = [&](const juce::MemoryBlock& state) {
+        p.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+    };
+    const auto render = [&](const Signal& source) {
+        const bool hasAux = p.getChannelCountOfBus(false, 1) == 2;
+        juce::AudioBuffer<float> data(hasAux ? 4 : 2, block);
+        juce::MidiBuffer midi;
+        Output out{Signal(source.size()), Signal(source.size())};
+        for (int start = 0; start < frames; start += block) {
+            data.clear();
+            for (int i = 0; i < block; ++i)
+                for (int c = 0; c < 2; ++c) data.setSample(c, i, source[2*(start+i)+c]);
+            p.processBlock(data, midi);
+            for (int i = 0; i < block; ++i)
+                for (int c = 0; c < 2; ++c) {
+                    out.main[2*(start+i)+c] = data.getSample(c, i);
+                    if (hasAux) out.aux[2*(start+i)+c] = data.getSample(c+2, i);
+                }
+        }
+        p.releaseResources();
+        return out;
+    };
+    recall(p, 0, block);
+    const auto hall = render(input).main;
+    recall(p, 1, block);
+    const auto delay = render(input).main;
+    auto dry = input;
+    std::move_backward(dry.begin(), dry.end()-2, dry.end());
+    dry[0] = dry[1] = 0;
+    require(hall != dry && delay != dry && hall != delay, "Dual VST3 test requires the imported V4.10 ROM");
+    recall(p, 1, block);
+    const auto cascadeReference = render(hall).main;
+
+    auto layout = p.getBusesLayout();
+    require(layout.outputBuses.size() == 2, "VST3 did not expose a second output bus");
+    layout.getChannelSet(false, 1) = juce::AudioChannelSet::stereo();
+    require(p.setBusesLayout(layout), "VST3 did not enable the Aux bus");
+    const auto split = withRouting(original, {Configuration::StereoSplit, lex480::Monitor::Main, 1});
+    setState(split);
+    p.prepareToPlay(rate, block);
+    require(p.getCurrentProgram() == 1, "Saved MACH B focus was lost");
+    require(p.getLatencySamples() == 1, "VST3 Stereo Split latency differs");
+    juce::MemoryBlock saved;
+    p.getStateInformation(saved);
+    const auto splitOut = render(input);
+    require(splitOut.main == hall && splitOut.aux == delay, "VST3 Stereo Split routing differs");
+
+    const auto cascade = withRouting(original, {Configuration::Cascade});
+    setState(cascade);
+    p.prepareToPlay(rate, block);
+    require(p.getLatencySamples() == 2, "VST3 Cascade latency differs");
+    auto aligned = hall;
+    std::move_backward(aligned.begin(), aligned.end()-2, aligned.end());
+    aligned[0] = aligned[1] = 0;
+    const auto cascadeOut = render(input);
+    require(cascadeOut.main == cascadeReference && cascadeOut.aux == aligned, "VST3 Cascade routing differs");
+
+    setState(saved);
+    p.prepareToPlay(rate, block);
+    require(p.getCurrentProgram() == 1, "VST3 session did not restore the selected machine");
+    const auto restored = render(input);
+    require(restored.main == splitOut.main && restored.aux == splitOut.aux, "VST3 session changed the routed signal");
+    std::cout << "Dual VST3 passed: enabled Aux, Stereo Split, Cascade, MACH focus and state recall." << std::endl;
+}
+
 void stateRecall(juce::AudioPluginInstance& p) {
     constexpr int block = 128;
     recall(p, 0, block);
@@ -219,7 +317,7 @@ void gui(juce::AudioPluginInstance& p) {
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI juce;
     try {
-        require(argc >= 2, "Usage: Lex480Vst3Host bundle [--menu | --gui | --state | --state-out index file | --state-in initial file expected | --reject-program reserved initial | --render index input output block actionFrame [editID normalized]]");
+        require(argc >= 2, "Usage: Lex480Vst3Host bundle [--menu | --gui | --dual-machines | --state | --state-out index file | --state-in initial file expected | --reject-program reserved initial | --render index input output block actionFrame [editID normalized]]");
         juce::AudioPluginFormatManager manager;
         manager.addFormat(std::make_unique<juce::VST3PluginFormat>());
         juce::OwnedArray<juce::PluginDescription> found;
@@ -231,6 +329,7 @@ int main(int argc, char** argv) {
         if (!unit) throw std::runtime_error(error.toStdString());
         if (argc == 2) smoke(*unit);
         else if (argc == 3 && std::string_view(argv[2]) == "--menu") menu(*unit);
+        else if (argc == 3 && std::string_view(argv[2]) == "--dual-machines") dualMachines(*unit);
         else if (argc == 3 && std::string_view(argv[2]) == "--state") stateRecall(*unit);
         else if (argc == 5 && std::string_view(argv[2]) == "--state-out")
             stateFile(*unit, std::stoi(argv[3]), juce::File(argv[4]));

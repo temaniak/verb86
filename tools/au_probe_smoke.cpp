@@ -148,10 +148,11 @@ public:
             call<Function>(kAudioUnitScheduleParametersSelect, events, count);
     }
 
-    OSStatus render(AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp, UInt32 frames, AudioBufferList* b) {
+    OSStatus render(AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp, UInt32 frames, AudioBufferList* b,
+                    AudioUnitElement bus = 0) {
         using Function = OSStatus (*)(void*, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32, UInt32, AudioBufferList*);
-        return registered ? AudioUnitRender(registered, flags, timestamp, 0, frames, b) :
-            call<Function>(kAudioUnitRenderSelect, flags, timestamp, 0, frames, b);
+        return registered ? AudioUnitRender(registered, flags, timestamp, bus, frames, b) :
+            call<Function>(kAudioUnitRenderSelect, flags, timestamp, bus, frames, b);
     }
 
 private:
@@ -322,6 +323,7 @@ AudioComponentDescription description(bool installed) {
 
 #include "au_larc_audit.hpp"
 #include "au_factory_audit.hpp"
+#include "au_dual_audit.hpp"
 
 int exercise(const char* path, const char* input, const char* output, const char* timingPath, unsigned block,
              bool installed) {
@@ -498,6 +500,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 6 && std::string_view(argv[1]) == "--prepared-pcm")
             return renderPrepared(argv[2], argv[3], argv[4], static_cast<unsigned>(std::stoul(argv[5])));
+        if (argc == 3 && std::string_view(argv[1]) == "--dual-machines") return auditDualMachines(argv[2]);
         if (argc == 3 && std::string(argv[1]) == "--factory-contract") return auditProgramMenu(argv[2], true);
         if (argc == 3 && std::string(argv[1]) == "--program-menu") return auditProgramMenu(argv[2]);
         if (argc == 4 || argc == 5) {

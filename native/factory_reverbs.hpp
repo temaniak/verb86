@@ -59,7 +59,8 @@ public:
     static bool dependsOnPreset(AudioUnitPropertyID p) {
         return p == kAudioUnitProperty_PresentPreset || p == kAudioUnitProperty_ParameterList ||
                p == kAudioUnitProperty_ParameterClumpName || p == kAudioUnitProperty_ParameterValueStrings ||
-               p == kAudioUnitProperty_ParameterInfo || p == kAudioUnitProperty_TailTime;
+               p == kAudioUnitProperty_ParameterInfo || p == kAudioUnitProperty_TailTime ||
+               p == kAudioUnitProperty_Latency;
     }
     OSStatus add(AudioUnitPropertyID p, AudioUnitPropertyListenerProc proc, void* context) {
         if (!proc || !dependsOnPreset(p)) return kAudioUnitErr_InvalidProperty;

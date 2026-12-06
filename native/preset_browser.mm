@@ -44,6 +44,9 @@ public:
         const UInt32 pressed = 1;
         AudioUnitSetProperty(unit, lex480::larcActionProperty, kAudioUnitScope_Global, 0, &pressed, sizeof(pressed));
     }
+    void setRouting(lex480::Routing route) override {
+        AudioUnitSetProperty(unit, lex480::routingProperty, kAudioUnitScope_Global, 0, &route, sizeof(route));
+    }
     juce::String romSource() const override {
         CFStringRef path = nullptr;
         UInt32 bytes = sizeof(path);

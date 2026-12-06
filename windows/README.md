@@ -4,6 +4,14 @@ The macOS AU and the macOS/Windows VST3 use the full 480L 4.10 factory bank, LAR
 
 The source of the bank and the render loop is in `native/factory_bank.hpp` and `native/factory_playback.hpp`. The two plugin backends connect the same `native/larc_editor.cpp` to their host. VST3 exports the native IDs 0–244, including Program at ID 1. IDs 245 and 246 expose the editor’s Kill Dry and button action to host automation. JUCE provides the VST3 bypass and the standard factory program list. The set of VST3 host parameter IDs is fixed. The LARC panel shows the pages and active faders for the selected program.
 
+## Machines and outputs
+
+Use the configuration button below the bank selector to choose Single, Stereo Split, Mono Split or Cascade. In a split or cascade, **MACH A/B** selects the machine for program loading and fader changes. The two programs, edits, Kill Dry switches and configuration are stored in the session. Each plug-in instance reads one ROM source for both machines. Projects from the previous release retain the existing Single behavior and published parameter IDs.
+
+Main and Aux are stereo output buses. VST3 exposes Aux as an optional bus. AU hosts can request two output elements before initialization. With a single stereo output, the editor can monitor Main, Aux or an equal-gain fold-down in the split modes. Cascade sends the integer PCM output of A to B and aligns Aux with Main for the host's two-sample latency compensation. Mono Split feeds each selected physical input to both input channels of its assigned engine.
+
+The internal hosts accept `--dual-machines` to check the routed audio and session recall. Point `LEX480_ROM_SELECTION_FILE` at a file containing the absolute path to the V4.10 archive. The native 68008 study is recorded in [Native Host 68008](../docs/Native-Host-68008.md).
+
 ## Build from local inputs
 
 The audited full AU preparation directory contains generated factory includes, `catalog.json`, `bank-menu.json`, `larc-pages.json` and `builtin-au-audit.json`. Its bundle’s `Contents/Resources` holds the matching runtime cache. The user supplies the four ROM chips or the complete V4.10 archive at runtime. Generated tables, prepared caches and test evidence stay local.

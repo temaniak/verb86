@@ -1,4 +1,5 @@
 #pragma once
+#include "machine_routing.hpp"
 #include <array>
 #include <cstdint>
 
@@ -13,5 +14,8 @@ struct EditorState {
     std::uint32_t romReady;
     std::array<std::uint16_t, 256> words;
     std::uint32_t pitchSteps = UINT32_MAX;
+    Routing route;
+    std::uint8_t machine = 0;
+    bool separateAux = false;
 };
 }
