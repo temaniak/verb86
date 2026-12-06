@@ -56,6 +56,7 @@ public:
     }
     unsigned runHostArithmetic(unsigned instructionLimit);
     void im1();
+    void resetZ80(std::span<const std::uint8_t> firmware);
     void setDabRead(std::uint32_t address, std::uint8_t byte) {
         nativeState.dabAddress = address;
         nativeState.dabByte = byte;

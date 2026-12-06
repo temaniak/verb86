@@ -606,6 +606,17 @@ void PcodeCpu::jump(std::uint32_t address) {
     else pack<false>(registers.data() + counterRegister, counterSize, counter);
 }
 
+void PcodeCpu::resetZ80(std::span<const std::uint8_t> firmware) {
+    std::fill(memory.begin(), memory.end(), 0);
+    std::fill(registers.begin(), registers.end(), 0);
+    std::fill(unique.begin(), unique.end(), 0);
+    putBytes(0, firmware);
+    clearWrites();
+    instructions = specializedInstructions = 0;
+    interruptibleAt = INT64_MAX;
+    jump(0);
+}
+
 void PcodeCpu::im1() {
     const auto nextSp = (reg(sp) - 2) & 0xffff;
     setReg(sp, nextSp);

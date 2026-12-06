@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <initializer_list>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -16,6 +17,7 @@
 #include <windows.h>
 #endif
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #ifdef LEX480_HALL_RESET_PROBE
 #include <fstream>
@@ -30,6 +32,9 @@ constexpr unsigned maxFrames = 512;
 constexpr unsigned maxEdits = 16;
 constexpr unsigned maxEvents = maxFrames * words;
 constexpr unsigned mailbox = 0x1d00;
+constexpr unsigned delay1L = 6;
+constexpr unsigned delayMaster = 20;
+constexpr unsigned maxDelayWord = 16363;
 constexpr unsigned sentinel = 0xdead0;
 constexpr std::array<unsigned, 6> wcsLanes{0x4300, 0x6300, 0x4280, 0x6280, 0x4180, 0x6180};
 constexpr std::array<unsigned, 2> slaveBus{0x48000, 0x4c000};
@@ -141,9 +146,7 @@ unsigned z80Ticks(const PcodeCpu& cpu, unsigned pc, unsigned op, unsigned next) 
         if ((second & 0xc7) == 0x43) return 20;
         if ((second & 0xc7) == 0x42) return 15;
         if (second == 0x44) return 8;
-#ifdef LEX480_HALL_RESET_PROBE
-        if (second == 0x56) return 8; // IM 1 in the actual reset prologue
-#endif
+        if (second == 0x56) return 8; // IM 1 in the Z80 reset prologue.
         if (second == 0x45 || second == 0x4d) return 14;
         if (second == 0xa0 || second == 0xa8) return 16;
         if (second == 0xb0 || second == 0xb8) return next == pc ? 21 : 16;
@@ -272,7 +275,8 @@ int adcChannel(std::uint64_t word) {
 
 class Controller {
 public:
-    Controller(const std::filesystem::path&, const std::uint16_t*, const std::uint16_t*, const rom::Images*);
+    Controller(const std::filesystem::path&, const std::uint16_t*, const std::uint16_t*, const rom::Images*,
+               std::optional<Lex480DoubleDelayMode> delayMode = std::nullopt);
     // Decode the initial board plan without consuming input or advancing either CPU.
     bool prepareAudio() { return !fault && (dabFeedback || prepareHsp(0)); }
     void setEventTrace(bool enabled) noexcept {
@@ -317,12 +321,17 @@ private:
     }
     void emit(std::uint64_t, int, Event, unsigned, unsigned, unsigned, unsigned = 1);
     void advanceWcs(unsigned id, std::uint64_t stop);
-    void advanceSlave(unsigned, std::uint64_t stop);
+    template<bool Startup = false> void advanceSlave(unsigned, std::uint64_t stop);
     void advanceSlaves(std::uint64_t stop);
     void advance(std::uint64_t fence);
     unsigned timer(std::uint64_t deadline, const std::uint32_t* input);
     std::uint64_t nextTimerTick() const noexcept { return 7665 + (191616 * irqNumber + 24) / 25; }
     void capturePeaks(const std::uint32_t* input, unsigned boundary, bool before);
+    void loadDoubleDelay(const rom::Images& images);
+    void sendZ80(unsigned machine, std::uint8_t command, std::span<const std::uint8_t> data);
+    void setupZ80(unsigned machine, std::uint8_t command, std::initializer_list<std::uint8_t> data = {});
+    void settleZ80(unsigned machine);
+    bool editDoubleDelay();
     void queueEdit(const Lex480Edit&);
     void pumpHost();
     void publishHostBus();
@@ -367,6 +376,8 @@ private:
     } freeze;
     bool inFreeze = false;
     bool markSingleEdit = false;
+    bool nativeDelayEdit = false;
+    std::optional<Lex480DoubleDelayMode> doubleDelayMode;
     std::vector<std::uint8_t> record;
     std::array<AdcGates, maxFrames + 4> adcGates{};
     std::array<unsigned, 2> peak{};
@@ -392,7 +403,8 @@ private:
 };
 
 Controller::Controller(const std::filesystem::path& prepared, const std::uint16_t* rows,
-                       const std::uint16_t* candidates, const rom::Images* imported)
+                       const std::uint16_t* candidates, const rom::Images* imported,
+                       std::optional<Lex480DoubleDelayMode> delayMode)
     : host(prepared, "host", false, fault),
       slaves{Slave(prepared, "z80-0", fault), Slave(prepared, "z80-1", fault)},
       hsp(lex480_hsp_create(), lex480_hsp_destroy), hostSp(host.registerIndex("SP")),
@@ -445,6 +457,16 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
                 }
             }
         }
+    }
+    if (delayMode) {
+        if (!imported) throw std::runtime_error("Double Delay requires the V4.10 ROM");
+        constexpr unsigned factoryAddress = 0x0239e0;
+        const auto stock = std::span(imported->host).subspan(factoryAddress - rom::base, 16 + 21 * 2);
+        if (!std::equal(stock.begin(), stock.end(), record.begin(), record.end()))
+            throw std::runtime_error("Double Delay controller requires the V4.10 factory program 6.2");
+        if (*delayMode == Lex480DoubleDelayMode::Native) loadDoubleDelay(*imported);
+        doubleDelayMode = delayMode;
+        if (fault) throw std::runtime_error(errorText());
     }
     if (dopplerBoard) {
         // The original Z80 object patches the loop counts and IM1 vector.
@@ -562,6 +584,7 @@ void Controller::advanceWcs(unsigned id, std::uint64_t stop) {
     }
 }
 
+template<bool Startup>
 void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
     auto& slave = slaves[id];
     auto& cpu = slave.cpu;
@@ -573,7 +596,7 @@ void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
         if (!slave.waitingDab && slave.irqPending && cpu.instructions >= cpu.interruptibleAt) {
             const auto command = cpu.value(mailbox, 1);
             slave.irqReturn = static_cast<int>(cpu.pc());
-            emit(slave.tick, id, Im1, cpu.pc(), mailbox, command);
+            if constexpr (!Startup) emit(slave.tick, id, Im1, cpu.pc(), mailbox, command);
             cpu.im1();
             slave.irqPending = false;
             slave.tick += 13;
@@ -626,8 +649,12 @@ void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
             for (unsigned i = 0; i < write.size; ++i) {
                 const auto address = write.address + i;
                 const auto kind = wcsIndex(address) >= 0 ? Wcs : strobe(address) ? Strobe : Unused;
-                emit(slave.tick - 3 * (write.size - i - 1), id, kind, pc, address, (write.value >> (8 * i)) & 255);
-                if (fault) return;
+                // Startup takes place with audio stopped. The memory writes have
+                // already reached SRAM and WCS. Fetch begins on the final page.
+                if constexpr (!Startup) {
+                    emit(slave.tick - 3 * (write.size - i - 1), id, kind, pc, address, (write.value >> (8 * i)) & 255);
+                    if (fault) return;
+                }
                 if (pitchBoard && pitchSync[id] && address == 0x4002) {
                     const unsigned event = 0xe454u + 4u * id;
                     if (!host.value(event, 4)) host.put(event, 1, 4);
@@ -652,7 +679,7 @@ void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
                 fail("Z80 RETI did not pop the return address with the mailbox cleared", cpu.pc());
                 return;
             }
-            emit(slave.tick, id, Reti, pc, mailbox, 0);
+            if constexpr (!Startup) emit(slave.tick, id, Reti, pc, mailbox, 0);
             slave.irqReturn = -1;
             slave.irqComplete = slave.tick;
         }
@@ -807,6 +834,8 @@ bool Controller::hostBoundary() {
     return true;
 }
 
+#include "double_delay_control.inc"
+
 void Controller::queueEdit(const Lex480Edit& edit) {
     if (queuedEdits == maxEdits) {
         fail("Live edit queue is full");
@@ -885,8 +914,15 @@ void Controller::pumpHost() {
     const auto start = profiling ? Clock::now() : Clock::time_point{};
     const auto cpuStart = profiling ? threadNanos() : 0;
     if (waitingSlave >= 0) {
-        returnHost(0);
         waitingSlave = -1;
+        if (nativeDelayEdit) {
+            nativeDelayEdit = false;
+            editing = false;
+            emit(cursor, -1, ParameterDone, 0, current.parameter, current.value, 2);
+            return;
+        } else {
+            returnHost(0);
+        }
     }
     if (!editing) {
         current = editQueue[editHead];
@@ -906,9 +942,11 @@ void Controller::pumpHost() {
                 record[offset] = static_cast<std::uint8_t>(current.value >> 8);
                 record[offset + 1] = static_cast<std::uint8_t>(current.value);
             }
+            if (editDoubleDelay()) return;
+            const bool delayLarc = doubleDelayMode == Lex480DoubleDelayMode::RomLarc && current.parameter == delay1L;
             const bool randomInfinite = host.value(0xbe70, 2) == 0x67 &&
                 (freeze.live || host.value(0xbb3a, 2) == 64 || (current.parameter == 2 && current.value == 64));
-            if (pitchBoard || dopplerBoard || masteringFamily || randomInfinite) {
+            if (pitchBoard || dopplerBoard || masteringFamily || randomInfinite || delayLarc) {
                 // One iteration of the original record-load transaction.
                 // Whole-record redispatch replaces Glide with Fine, or
                 // re-applies finite feedback coefficients during Infinite.
@@ -1410,6 +1448,17 @@ Lex480Controller* lex480_controller_create_with_rom(const char* prepared, const 
                                                     char* error, std::size_t capacity) {
     try {
         return new Lex480Controller(prepared, rows, candidates, imported);
+    } catch (const std::exception& failure) {
+        std::snprintf(error, capacity, "%s", failure.what());
+        return nullptr;
+    }
+}
+
+Lex480Controller* lex480_controller_create_double_delay(const char* prepared, const std::uint16_t* rows,
+                                                        const std::uint16_t* candidates, const lex480::rom::Images* imported,
+                                                        Lex480DoubleDelayMode mode, char* error, std::size_t capacity) {
+    try {
+        return new Lex480Controller(prepared, rows, candidates, imported, mode);
     } catch (const std::exception& failure) {
         std::snprintf(error, capacity, "%s", failure.what());
         return nullptr;
