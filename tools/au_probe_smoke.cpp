@@ -442,10 +442,62 @@ int exercise(const char* path, const char* input, const char* output, const char
     return 0;
 }
 
+// Render the initial prepared board, including its last delayed sample.
+int renderPrepared(const char* binary, const char* input, const char* outputPath, unsigned block) {
+    if (!block || block > maxFrames) throw std::runtime_error("Unsupported block size");
+    ProbeInstance au(factoryFor(binary, false), description(false), false);
+    Fixture fixture(input);
+    if (!fixture.edits.empty()) throw std::runtime_error("Frequency check expects the factory setting");
+    AURenderCallbackStruct callback{pull, &fixture};
+    check(au.setProperty(kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
+                         &callback, sizeof(callback)), "Connect input");
+    UInt32 maximum = block;
+    check(au.setProperty(kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global,
+                         &maximum, sizeof(maximum)), "Set block size");
+    Float64 sampleRate = 0;
+    UInt32 bytes = sizeof(sampleRate);
+    check(au.getProperty(kAudioUnitProperty_SampleRate, &sampleRate, &bytes), "Read sample rate");
+    if (sampleRate != 48000) throw std::runtime_error("Frequency check requires 48 kHz");
+    check(au.initialize(), "Initialize");
+    Float64 latency = 0;
+    bytes = sizeof(latency);
+    check(au.getProperty(kAudioUnitProperty_Latency, &latency, &bytes), "Read latency");
+    if (std::abs(latency * sampleRate - 1) > 1e-12)
+        throw std::runtime_error("Frequency check expects one sample of latency");
+    std::ofstream output(outputPath, std::ios::binary);
+    if (!output) throw std::runtime_error("Could not open PCM output");
+    std::array<float, 2 * maxFrames> planes{};
+    std::array<std::int32_t, 2 * maxFrames> pcm{};
+    const auto total = fixture.frames() + 1;
+    for (unsigned frame = 0; frame < total; frame += block) {
+        const auto count = std::min(block, total - frame);
+        AudioBuffers buffers{2, {{1, count * UInt32{sizeof(float)}, planes.data()},
+                                  {1, count * UInt32{sizeof(float)}, planes.data() + block}}};
+        AudioTimeStamp timestamp{};
+        timestamp.mSampleTime = frame;
+        timestamp.mFlags = kAudioTimeStampSampleTimeValid;
+        AudioUnitRenderActionFlags flags = 0;
+        check(au.render(&flags, &timestamp, count, buffers.list()), "AudioUnitRender");
+        for (unsigned n = 0; n < count; ++n) {
+            if (!std::isfinite(planes[n]) || !std::isfinite(planes[n + block]))
+                throw std::runtime_error("Non-finite PCM returned by the AU");
+            pcm[2 * n] = std::lround(planes[n] * pcmScale);
+            pcm[2 * n + 1] = std::lround(planes[n + block] * pcmScale);
+        }
+        const auto drop = frame == 0 ? 2 : 0;
+        output.write(reinterpret_cast<const char*>(pcm.data() + drop), (2 * count - drop) * sizeof(pcm[0]));
+    }
+    if (!output) throw std::runtime_error("PCM write failed");
+    std::cout << au.route() << '\n';
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 6 && std::string_view(argv[1]) == "--prepared-pcm")
+            return renderPrepared(argv[2], argv[3], argv[4], static_cast<unsigned>(std::stoul(argv[5])));
         if (argc == 3 && std::string(argv[1]) == "--program-menu") return auditProgramMenu(argv[2]);
         if (argc == 4 || argc == 5) {
             const std::string_view mode(argv[1]);

@@ -40,7 +40,7 @@ struct BusWrite {
 
 class PcodeCpu {
 public:
-    enum class Watch { Off, Slave, Peak, PitchAperture };
+    enum class Watch { Off, Slave, Peak, PitchAperture, EqAperture };
     struct Register {
         std::string name;
         std::uint32_t offset;
@@ -107,6 +107,7 @@ private:
         std::uint8_t length;
         bool fixExtend;
         bool divuIndirect;
+        std::uint8_t testedBitMask = 0;
         std::uint64_t signature;
         std::uint64_t signatureMask;
         const aot::Instruction* compiled;
@@ -117,6 +118,7 @@ private:
     bool checkAddress(std::uint32_t, unsigned) const;
     static Operand readOperand(PreparedFile&);
     template<bool LE> bool execute();
+    void finishBitTest(const Instruction&);
     template<bool LE> std::uint64_t readMemory(std::uint32_t address, unsigned size) const;
     template<bool LE> std::uint64_t readProgramData(std::uint32_t address, unsigned size) const;
     template<bool LE> void writeMemory(std::uint32_t address, unsigned size, std::uint64_t value);
@@ -139,6 +141,7 @@ private:
     unsigned counterSize;
     std::uint32_t memorySpace;
     unsigned sp, xf = 0, cf = 0, vf = 0, nf = 0, zf = 0;
+    unsigned z80FlagsOffset = 0;
     std::array<unsigned, 8> dataRegisters{}, addressRegisters{};
     std::vector<Register> names;
     std::vector<std::uint8_t> memory, registers, unique;

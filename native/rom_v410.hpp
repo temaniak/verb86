@@ -12,6 +12,10 @@ namespace lex480::rom {
 
 enum class Status : std::uint32_t { Missing, Loading, Ready, Invalid, CacheError, SaveError };
 
+constexpr bool usesMasteringProms(unsigned algorithm) noexcept {
+    return algorithm == 0x0f || algorithm == 0x32 || algorithm == 0x70 || algorithm == 0x82;
+}
+
 struct Chip {
     std::uint32_t address;
     std::size_t size;

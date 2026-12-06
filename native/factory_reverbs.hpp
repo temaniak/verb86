@@ -2,9 +2,7 @@
 
 #include "controller_api.hpp"
 #include "larc_parameters.hpp"
-#ifdef LEX480_EXTERNAL_ROM
 #include "rom_v410.hpp"
-#endif
 #include <AudioToolbox/AudioToolbox.h>
 #include <dispatch/dispatch.h>
 #include <algorithm>
@@ -138,7 +136,7 @@ class Bank {
         }
 #endif
 #ifdef LEX480_MASTERING_LEVELS
-        if (larc::masteringLevel(presets[index].family).coarse != larc::invalid) {
+        if (lex480::rom::usesMasteringProms(presets[index].family)) {
             control = masteringRows.data();
             fallback = masteringCandidates.data();
         }

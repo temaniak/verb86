@@ -310,7 +310,7 @@ private:
     void capturePeaks(const std::uint32_t* input, unsigned boundary, bool before);
     void queueEdit(const Lex480Edit&);
     void pumpHost();
-    void publishPitchBus();
+    void publishHostBus();
     bool pitchHostWait();
     void beginHost(std::uint32_t pc, std::uint32_t stack);
     void returnHost(std::uint32_t value);
@@ -343,7 +343,7 @@ private:
     std::unique_ptr<Lex480Hsp, decltype(&lex480_hsp_destroy)> hsp;
     std::uint64_t cursor = 0, frames = 0, blockStart = 0, irqNumber = 0;
     std::uint32_t ticks = 0;
-    unsigned hostSp, hostD0, hostA0, hostD1, hostD2, hostD3;
+    unsigned hostSp, hostD0, hostA0, hostA2, hostD1, hostD2, hostD3;
     struct FreezeTask {
         HostContext context;
         std::uint64_t wake = 0;
@@ -364,6 +364,7 @@ private:
     int waitingSlave = -1;
     bool pitchBoard = false;
     bool dopplerBoard = false;
+    PcodeCpu::Watch hostBusWatch = PcodeCpu::Watch::Off;
     unsigned masteringFamily = 0;
     unsigned faderWords = 0;
     unsigned pitchPctl = 0;
@@ -381,6 +382,7 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
       slaves{Slave(prepared, "z80-0", fault), Slave(prepared, "z80-1", fault)},
       hsp(lex480_hsp_create(), lex480_hsp_destroy), hostSp(host.registerIndex("SP")),
       hostD0(host.registerIndex("D0")), hostA0(host.registerIndex("A0")),
+      hostA2(host.registerIndex("A2")),
       hostD1(host.registerIndex("D1")), hostD2(host.registerIndex("D2")), hostD3(host.registerIndex("D3")) {
     if (host.registerNames().size() > HostContext{}.registers.size())
         throw std::runtime_error("Too many Random Hall host registers");
@@ -393,21 +395,20 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
     pitchBoard = record[0] == 0 && record[1] == 0x12;
     dopplerBoard = record[0] == 0 && record[1] == 0x0b;
     faderWords = (record.size() - 16) / 2;
-    if (record[0] == 0) {
-        switch (record[1]) {
-        case 0x0f:
+    if (record[0] == 0 && rom::usesMasteringProms(record[1])) {
+        masteringFamily = record[1];
+        if (masteringFamily == 0x0f) {
             // The final three Stereo Adjust words belong to live LARC RAM.
             faderWords = 21;
-            [[fallthrough]];
-        case 0x32: case 0x70: case 0x82:
-            masteringFamily = record[1];
-            break;
         }
     }
     if (pitchBoard) {
         pitchPctl = host.value(0xc0015, 1);
-        host.setWatch(PcodeCpu::Watch::PitchAperture);
+        hostBusWatch = PcodeCpu::Watch::PitchAperture;
     }
+    const bool parametricEq = masteringFamily == 0x32 || masteringFamily == 0x70;
+    if (parametricEq) hostBusWatch = PcodeCpu::Watch::EqAperture;
+    host.setWatch(hostBusWatch);
     if (imported) {
         for (const auto& chip : rom::chips)
             host.putBytes(chip.address, std::span(imported->host).subspan(chip.address - rom::base, chip.size));
@@ -419,6 +420,11 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
                     // This overlay disables the generic page-select strobe.
                     cpu.putBytes(0, code.first(0x0c));
                     cpu.putBytes(0x0f, code.subspan(0x0f, size - 0x0f));
+                } else if (parametricEq && address == 0x3b) {
+                    // The running Z80 loader stores its ten 8-byte descriptors
+                    // in the SRAM originally occupied by this part of the ROM.
+                    cpu.putBytes(address, code.subspan(address, 0x7cd - address));
+                    cpu.putBytes(0x81d, code.subspan(0x81d));
                 } else {
                     cpu.putBytes(address, code.subspan(address, size));
                 }
@@ -431,7 +437,7 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
         for (auto address : {0x100cu, 0x1031u, 0x10ceu, 0x10f2u, 0x1103u})
             slaves[0].cpu.bindZ80ImmediateWord(address);
     }
-    if (masteringFamily == 0x0f || masteringFamily == 0x82)
+    if (masteringFamily)
         lex480_hsp_hold_wide_operand(hsp.get());
     for (unsigned id = 0; id < slaves.size(); ++id) {
         auto& slave = slaves[id];
@@ -796,7 +802,7 @@ void Controller::queueEdit(const Lex480Edit& edit) {
     pumpHost();
 }
 
-void Controller::publishPitchBus() {
+void Controller::publishHostBus() {
     for (const auto& write : host.captured()) {
         if (write.address == 0xc0015) {
             // SP0WR/ latches the two active-low INT inputs together.
@@ -818,7 +824,7 @@ void Controller::publishPitchBus() {
             const unsigned id = (write.address >> 14) & 1u;
             const unsigned offset = write.address - slaveBus[id];
             if (write.size > 4 || offset + write.size > 0x2000) {
-                fault.set("68008 PC", "Pitch DMA crosses slave RAM boundary", write.pc, write.address);
+                fault.set("68008 PC", "DMA crosses slave RAM boundary", write.pc, write.address);
                 break;
             }
             const std::array<std::uint8_t, 4> bytes{
@@ -935,6 +941,19 @@ void Controller::pumpHost() {
         }
 #endif
         if (pitchBoard && pitchHostWait()) return;
+        if (hostBusWatch == PcodeCpu::Watch::EqAperture &&
+            (host.pc() == 0x6e4a2 || host.pc() == 0x6ed98)) {
+            // TST.B $1f06(A2) waits until the Z80 has consumed its command.
+            const auto base = host.reg(hostA2);
+            const unsigned id = base == slaveBus[1] ? 1 : 0;
+            if (base != slaveBus[id]) {
+                fault.set("68008 PC", "EQ poll outside slave RAM", host.pc(), base);
+                return;
+            }
+            const auto busy = slaves[id].cpu.value(0x1f06, 1);
+            host.put(base + 0x1f06, busy, 1);
+            if (busy) return;
+        }
         if (host.pc() == 0x89930) {
             const auto id = slaveArgument();
             if (fault) return;
@@ -957,7 +976,7 @@ void Controller::pumpHost() {
             continue;
         }
         if (!checkHostPc() || (!hostBoundary() && !host.step())) return;
-        if (pitchBoard) publishPitchBus();
+        if (hostBusWatch != PcodeCpu::Watch::Off) publishHostBus();
     }
     fail("68008 exceeded the live parameter step bound", host.pc());
 }
@@ -1035,7 +1054,7 @@ unsigned Controller::timer(std::uint64_t deadline, const std::uint32_t* input) {
             fail("68008 exceeded the peak ISR step bound", host.pc());
             return boundary;
         }
-        host.setWatch(pitchBoard ? PcodeCpu::Watch::PitchAperture : PcodeCpu::Watch::Off);
+        host.setWatch(hostBusWatch);
         host.jump(pc);
         for (unsigned i = 0; i < registerCount; ++i) host.setReg(i, registers[i]);
         for (const auto& write : host.captured()) {

@@ -235,7 +235,14 @@ public class TracePreset extends GhidraScript {
         }
 
         void step() {
-            int opcode = littleEndian ? 0 : value(pc(), 2);
+            int opcode = value(pc(), littleEndian ? 1 : 2);
+            int bitOpcode = -1;
+            if (littleEndian && opcode == 0xcb) {
+                bitOpcode = value((pc() + 1) & 0xffff, 1);
+            } else if (littleEndian && (opcode == 0xdd || opcode == 0xfd)
+                       && value((pc() + 1) & 0xffff, 1) == 0xcb) {
+                bitOpcode = value((pc() + 3) & 0xffff, 1);
+            }
             if (cached == null) {
                 stepping = true;
                 try {
@@ -247,7 +254,12 @@ public class TracePreset extends GhidraScript {
                 cached.step();
             }
             instructions++;
-            if ((opcode & 0xf130) == 0xd100 && (opcode & 0xc0) != 0xc0) {
+            if ((bitOpcode & 0xc0) == 0x40) {
+                // Ghidra 12.1.4 leaves S and P/V unchanged for Z80 BIT.
+                int af = register("AF");
+                int sign = (bitOpcode & 0x38) == 0x38 ? 0x80 : 0;
+                setRegister("AF", (af & ~0x84) | ((af & 0x40) != 0 ? 0x04 : sign));
+            } else if ((opcode & 0xf130) == 0xd100 && (opcode & 0xc0) != 0xc0) {
                 // Ghidra 12.1.4 updates C but omits X in its M68k ADDX semantics.
                 setRegister("XF", register("CF"));
             }
@@ -278,8 +290,16 @@ public class TracePreset extends GhidraScript {
 
         void put(int address, byte[] bytes) {
             if (cached == null) {
-                thread.getState().setVar(language.getDefaultSpace().getAddress(address),
-                    bytes.length, true, bytes);
+                // Supplying a peripheral read can update the backing bytes
+                // during a guest instruction. Only guest stores drive the bus.
+                boolean wasStepping = stepping;
+                stepping = false;
+                try {
+                    thread.getState().setVar(language.getDefaultSpace().getAddress(address),
+                        bytes.length, true, bytes);
+                } finally {
+                    stepping = wasStepping;
+                }
             } else {
                 cached.put(address, bytes);
             }
@@ -1321,6 +1341,28 @@ public class TracePreset extends GhidraScript {
         }
     }
 
+    private boolean bindDirectSlaveRam(FactoryPreset preset) {
+        boolean eq = preset.algorithm == 0x32 || preset.algorithm == 0x70;
+        if (!eq && preset.algorithm != 0x12) return false;
+        for (int id = 0; id < slaves.length; id++)
+            host.put(0xe41a + id * 4, SLAVE_BUS[id], 4);
+        host.memoryRead = this::readAperture;
+        host.watch(address -> {
+            int relative = address - SLAVE_BUS[0];
+            return relative >= 0 && relative < slaves.length * 0x4000 && (relative & 0x3fff) < 0x2000;
+        }, write -> {
+            if (!eq && (write.pc < 0x6cfc0 || write.pc >= 0x6d376)) return;
+            int id = (write.address - SLAVE_BUS[0]) / 0x4000;
+            int offset = write.address - SLAVE_BUS[id];
+            if (offset + write.bytes.length > 0x2000)
+                throw new IllegalStateException("DMA crosses slave RAM boundary");
+            slaves[id].put(offset, write.bytes);
+            trace.printf("68008 %06x %s DMA %06x -> S%d/%04x <- %s%n", write.pc,
+                eq ? "EQ" : "Pitch", write.address, id, offset, HexFormat.of().formatHex(write.bytes));
+        });
+        return true;
+    }
+
     // The host and the reset Z80 have independent coordinates in this staged
     // observation. No host instruction count is converted to an audio tick.
     private void traceResetWrite(BusWrite write) {
@@ -1394,6 +1436,7 @@ public class TracePreset extends GhidraScript {
                     if (preset.algorithm != Integer.parseInt(fields[1])) {
                         throw new IllegalStateException("Factory slot and catalog algorithm disagree");
                     }
+                    bindDirectSlaveRam(preset);
                     initializeFirmware();
                     loadFactoryPreset(preset);
                     byte[][] stock = new byte[slaves.length][];
@@ -1452,19 +1495,7 @@ public class TracePreset extends GhidraScript {
         }
         host.memoryRead = this::readAperture;
         FactoryPreset selected = factoryPreset(slot);
-        if (selected.algorithm == 0x12) {
-            host.watch(address -> (address >= SLAVE_BUS[0] && address < SLAVE_BUS[0] + 0x2000) ||
-                                  (address >= SLAVE_BUS[1] && address < SLAVE_BUS[1] + 0x2000), write -> {
-                if (write.pc < 0x6cfc0 || write.pc >= 0x6d376) return;
-                int id = write.address < SLAVE_BUS[1] ? 0 : 1;
-                int offset = write.address - SLAVE_BUS[id];
-                if (offset + write.bytes.length > 0x2000)
-                    throw new IllegalStateException("Pitch DMA crosses slave RAM boundary");
-                slaves[id].put(offset, write.bytes);
-                trace.printf("68008 %06x Pitch DMA %06x -> S%d/%04x <- %s%n", write.pc, write.address, id,
-                    offset, HexFormat.of().formatHex(write.bytes));
-            });
-        } else if (feedbackStartup) {
+        if (!bindDirectSlaveRam(selected) && feedbackStartup) {
             host.watch(address -> address >= 0xc0010 && address <= 0xc0012,
                 write -> trace.printf("68008 %06x XREG %06x <- %s%n", write.pc, write.address,
                     HexFormat.of().formatHex(write.bytes)));
@@ -1673,6 +1704,7 @@ public class TracePreset extends GhidraScript {
             }
             createBoard(z80, image, staged != null, 2);
             FactoryPreset selected = factoryPreset(preset);
+            bindDirectSlaveRam(selected);
             initializeFirmware();
             loadFactoryPreset(selected);
             boolean steady = preset.equals("6.2");
