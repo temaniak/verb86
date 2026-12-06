@@ -73,10 +73,9 @@ class Bank {
 #else
         const auto number = presets[index].au.presetNumber;
 #endif
-        constexpr int doubleDelay62 = 52;
-        auto* engine = imported && number == doubleDelay62
-            ? lex480_controller_create_double_delay(paths[index].c_str(), control, fallback, imported,
-                                                    Lex480DoubleDelayMode::Native, error, sizeof(error))
+        auto* engine = imported && lex480::rom::isTwinDelaysProgram(number)
+            ? lex480_controller_create_twin_delays(paths[index].c_str(), control, fallback, imported,
+                                                   number, Lex480TwinDelaysMode::Native, error, sizeof(error))
             : lex480_controller_create_with_rom(paths[index].c_str(), control, fallback, imported, error, sizeof(error));
         if (engine) lex480_controller_set_event_trace(engine, false);
         if (engine && !lex480_controller_prepare_audio(engine)) {

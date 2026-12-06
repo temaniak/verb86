@@ -218,7 +218,7 @@ private:
     }
     float normalized(unsigned id, unsigned w) const {
         const auto max = last(id);
-        return max ? static_cast<float>(position(id,w)) / max : 0.0f;
+        return max ? static_cast<float>(std::min(position(id, w), max)) / max : 0.0f;
     }
     unsigned raw(unsigned id, float v) const {
         const unsigned p = juce::roundToInt(std::clamp(v, 0.0f, 1.0f) * last(id));
@@ -234,7 +234,13 @@ private:
         const auto machine = unit.machineFor(id);
         const auto token = unit.tokenForMachine(machine);
         if (!unit.hasFader(machine, id)) return;
-        if (w <= larc::controls[id].last || w == unit.factoryWord(machine, id, token))
+        const auto& control = larc::controls[id];
+        const auto& preset = factory::presets[factory::Bank::index(machine, token)];
+        // Twin Delays factory word 255 is the same saturated endpoint as the
+        // final position for level and pan. Retain the stored word on host echo.
+        if (lex480::rom::isTwinDelaysProgram(preset.identity.number) && w == control.last && w < 255 &&
+            unit.word(machine, id, token) == 255 && !control.factoryOnlyLabel) return;
+        if (w <= control.last || w == unit.factoryWord(machine, id, token))
             unit.setWord(machine, id, w, token);
     }
     void queueAction() { unit.queueAction(); }

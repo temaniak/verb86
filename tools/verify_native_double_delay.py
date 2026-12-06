@@ -1,10 +1,12 @@
-"""Compare native Double Delay load and the real V4.10 single-fader handler."""
+"""Compare the native Twin Delays controller with the original V4.10 controller."""
 import argparse
 from contextlib import contextmanager
 import ctypes as ct
 from hashlib import sha256
 import json
 from pathlib import Path
+import shutil
+import tempfile
 
 import numpy as np
 
@@ -45,14 +47,14 @@ FADERS = (
 class DoubleDelay:
     def __init__(self, binary, resources, rom_dir):
         self.lib = load_library(binary)
-        self.prepared = resources / "prepared/6.2"
+        self.prepared = resources / "prepared"
         rows = ct.c_uint16 * 1024
         prom = (resources / "experimental-proms.bin").read_bytes()
         self.tables = tuple(rows.from_buffer_copy(prom, start) for start in (0, 2048))
         self.rom = RomImages.from_buffer_copy((rom_dir / "host-68008-v410.bin").read_bytes()
                                              + (rom_dir / "hsp-z80-v410.bin").read_bytes())
-        self.create = self.lib.lex480_controller_create_double_delay
-        self.create.argtypes = [ct.c_char_p, rows, rows, ct.POINTER(RomImages), ct.c_uint8,
+        self.create = self.lib.lex480_controller_create_twin_delays
+        self.create.argtypes = [ct.c_char_p, rows, rows, ct.POINTER(RomImages), ct.c_uint, ct.c_uint8,
                                 ct.c_char_p, ct.c_size_t]
         self.create.restype = ct.c_void_p
         self.prepare = self.lib.lex480_controller_prepare_audio
@@ -61,15 +63,21 @@ class DoubleDelay:
         self.trace.argtypes, self.trace.restype = [ct.c_void_p, ct.c_bool], None
 
     @contextmanager
-    def open(self, native):
+    def open(self, native, program=52, prepared=None):
         error = ct.create_string_buffer(256)
-        board = self.create(bytes(self.prepared), *self.tables, ct.byref(self.rom), native, error, len(error))
+        folder = (prepared or self.prepared) / f"6.{program % 10}"
+        board = self.create(bytes(folder), *self.tables, ct.byref(self.rom), program, native, error, len(error))
         if not board:
             raise RuntimeError(error.value.decode())
         try:
             self.trace(board, True)
             if not self.prepare(board):
                 raise RuntimeError(self.lib.lex480_controller_error(board).decode())
+            if native:
+                state = CpuState()
+                self.lib.lex480_controller_state(board, -1, ct.byref(state))
+                if state.instructions or state.ram_size or state.register_count:
+                    raise ValueError("A native Twin Delays program instantiated a 68008")
             yield board
         finally:
             self.lib.lex480_controller_destroy(board)
@@ -103,8 +111,18 @@ class DoubleDelay:
             host_instructions += metrics.host_instructions
             count = ct.c_uint()
             events = self.lib.lex480_controller_events(board, ct.byref(count))
-            ordered_events.extend((e.tick, e.slave, e.kind, e.pc, e.address, e.value, e.size)
-                                  for e in events[:count.value] if e.kind in (0, 1, 3, 4, 11))
+            for e in events[:count.value]:
+                if e.kind in (0, 1, 3, 4, 5, 6, 7, 11):
+                    ordered_events.append((e.tick, e.slave, e.kind, e.pc, e.address, e.value, e.size))
+                elif e.kind == 28 or (e.kind == 8 and e.address == 0):
+                    # The stock ROM publishes the peak word to six unused
+                    # sinks at address zero. Compare one actual sample per IRQ.
+                    meter = (e.tick, -1, 28, 0, 0, e.value, 4)
+                    if not ordered_events or ordered_events[-1] != meter:
+                        ordered_events.append(meter)
+        # A scheduler pass can log one Z80 ahead of the other. The event ticks
+        # and the order on each individual bus are the observed timing.
+        ordered_events.sort(key=lambda event: (event[0], event[1]))
         return pcm, ordered_events, host_instructions
 
 
@@ -154,12 +172,14 @@ def check(effect):
             if len(different):
                 raise ValueError(f"{name}/{block}: PCM differs from ROM at frame {different[0]}")
             if events != ref_events:
-                raise ValueError(f"{name}/{block}: ordered Z80 writes or IRQ differs from ROM")
+                raise ValueError(f"{name}/{block}: ordered DSP or meter events differ from ROM")
+            if count != 0:
+                raise ValueError(f"{name}/{block}: the native controller executed 68008 instructions")
             irqs = tuple((event[1], event[5]) for event in events if event[2] == 3)
             if changes == single and (irqs != ((0, 7),) or count >= ref_count):
                 raise ValueError(f"{name}/{block}: expected one native delay command")
             row = {"scenario": name, "block": block, "frames": len(pcm),
-                   "z80_events": len(events), "mailbox_irqs": len(irqs),
+                   "bus_events": len(events), "mailbox_irqs": len(irqs),
                    "host_instructions": {"rom_larc": ref_count, "native": count},
                    "pcm_sha256": sha256(pcm.tobytes()).hexdigest()}
             if name in fader_irqs:
@@ -181,6 +201,52 @@ def check(effect):
     return report
 
 
+def check_bank(effect, z80_prepared):
+    # Create a separate preparation tree with only Z80 material. The oracle
+    # keeps the original files and runs the actual 68008.
+    code = z80_prepared / "code"
+    code.mkdir()
+    for file in (effect.prepared / "code").glob("instructions.dict*"):
+        shutil.copy2(file, code / file.name)
+    signal = np.random.default_rng(6003).integers(-60000, 60000, (98_304, 2), dtype=np.int32)
+    signal = signal * (((np.arange(len(signal)) // 137) % 8 + 1)[:, None]) // 8
+    signal = signal.astype(np.int32)
+    automated = [(3205 + 1537 * index, index, fader[1]) for index, fader in enumerate(FADERS)]
+    automated += [(42_117, 20, 54), (42_117, 6, 15734), (42_118, 17, 103),
+                  (42_130, 10, 0xffff), (42_137, 12, 0), (42_149, 18, 63)]
+    results = []
+    for number in range(51, 61):
+        slot = f"6.{number % 10}"
+        folder = z80_prepared / slot
+        folder.mkdir()
+        for file in (effect.prepared / slot).glob("z80-*"):
+            shutil.copy2(file, folder / file.name)
+        with effect.open(False, number) as rom, effect.open(True, number, z80_prepared) as native:
+            pages = list(effect.pages(rom))
+            if pages != list(effect.pages(native)):
+                raise ValueError(f"{slot}: the Z80 loader built different WCS pages")
+        row = {"slot": slot, "wcs_sha256": [sha256(p).hexdigest() for p in pages], "checks": []}
+        for block in (128, 256):
+            for name, changes in (("factory", []), ("automation", automated)):
+                with effect.open(False, number) as rom, effect.open(True, number, z80_prepared) as native:
+                    reference, ref_events, ref_count = effect.render(rom, signal, changes, block)
+                    pcm, events, count = effect.render(native, signal, changes, block)
+                if not np.any(pcm) or not np.array_equal(pcm, reference):
+                    differences = np.flatnonzero(np.any(pcm != reference, axis=1))
+                    raise ValueError(f"{slot}/{name}/{block}: PCM mismatch at frames {differences[:6]}")
+                if events != ref_events or count or not ref_count:
+                    raise ValueError(f"{slot}/{name}/{block}: DSP, input meter or host execution mismatch")
+                peak_samples = [event for event in events if event[2] == 28]
+                if not peak_samples or len(peak_samples) != sum(event[2] == 7 for event in events):
+                    raise ValueError(f"{slot}/{name}/{block}: expected one peak sample per IRQ")
+                row["checks"].append({"scenario": name, "block": block, "frames": len(pcm),
+                                      "edits": len(changes), "input_peak_samples": len(peak_samples),
+                                      "host_instructions": {"rom_larc": ref_count, "native": count},
+                                      "pcm_sha256": sha256(pcm.tobytes()).hexdigest()})
+        results.append(row)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
@@ -188,7 +254,10 @@ def main():
     parser.add_argument("--rom-dir", required=True, type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    report = check(DoubleDelay(args.binary, args.resources, args.rom_dir))
+    effect = DoubleDelay(args.binary, args.resources, args.rom_dir)
+    report = check(effect)
+    with tempfile.TemporaryDirectory(prefix="twin-delays-z80-") as directory:
+        report["bank"] = check_bank(effect, Path(directory))
     report["binary_sha256"] = sha256(args.binary.read_bytes()).hexdigest()
     result = json.dumps(report, indent=2)
     if args.out:

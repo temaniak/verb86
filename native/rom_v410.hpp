@@ -16,6 +16,12 @@ constexpr bool usesMasteringProms(unsigned algorithm) noexcept {
     return algorithm == 0x0f || algorithm == 0x32 || algorithm == 0x70 || algorithm == 0x82;
 }
 
+inline constexpr unsigned firstTwinDelaysProgram = 51;
+inline constexpr unsigned lastTwinDelaysProgram = 60;
+constexpr bool isTwinDelaysProgram(unsigned number) noexcept {
+    return number >= firstTwinDelaysProgram && number <= lastTwinDelaysProgram;
+}
+
 struct Chip {
     std::uint32_t address;
     std::size_t size;

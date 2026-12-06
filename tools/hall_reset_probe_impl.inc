@@ -11,6 +11,7 @@ void Controller::loadResetProbe(const std::filesystem::path& prepared) {
     while (in >> std::dec >> w.clocks >> std::hex >> w.pc >> w.address >> w.value >> std::dec >> w.width)
         p.writes.push_back(w);
     if (!in.eof() || p.writes.empty() || !dabFeedback) throw std::runtime_error("Incomplete reset fixture");
+    const auto& host = *legacyHost;
     p.ipl = host.registerIndex("IPL");
     p.hostA2 = host.registerIndex("A2");
     p.hostA3 = host.registerIndex("A3");
@@ -48,6 +49,7 @@ void Controller::finishProbeInstruction(unsigned id, std::uint64_t start, unsign
 }
 
 Controller::ProbeStep Controller::stepResetProbe() {
+    auto& host = *legacyHost;
     auto& p = resetProbe;
     const unsigned pc = host.pc();
     if (!p.active) {
