@@ -1,23 +1,40 @@
 // Double Delay 6.2 control on a V4.10 HSP pair. Program bytes come from the
 // imported ROM. The Z80 loader builds both writable microcode pages.
+constexpr std::array<std::uint8_t, 4> delayTapSlots{0x0e, 0x10, 0x0c, 0x0e};
+constexpr std::array<std::uint8_t, 2> fineDelaySlots{0x20, 0x22};
+constexpr std::uint8_t delayFade = 2;
+constexpr std::array<int, delayMaster + 1> delayWordLimits{
+    106, 106, 106, 106, 106, 106, // Dry and tap levels
+    maxDelayWord, maxDelayWord, maxDelayWord, maxDelayWord,
+    49, 49, 198, 198, 198, 198, // Fine delays and feedback
+    112, 112, 63, 63, 150 // Pan, roll-off and Master
+};
+
+unsigned delayPosition(unsigned word, unsigned parameter) noexcept {
+    // The ROM treats preset words as signed and clamps to the fader range.
+    return static_cast<unsigned>(std::clamp<int>(static_cast<std::int16_t>(word), 0, delayWordLimits[parameter]));
+}
+
 unsigned delayTapAddress(unsigned word, unsigned master) noexcept {
-    // Scale samples before truncating. Fine Delay addresses a separate tap.
-    const auto samples = std::min(maxDelayWord * 4, word * 4 * (master + 50) / 100);
+    // Keep individual sample positions until the next four-sample word.
+    const auto scaled = word * 4 * (master + 50) / 100;
+    const auto samples = scaled >= (maxDelayWord + 1) * 4 ? maxDelayWord * 4 : scaled;
     return 0xffffu - samples;
 }
 
 unsigned delayPresetWord(std::span<const std::uint8_t> record, unsigned parameter) noexcept {
     const unsigned offset = 16 + 2 * parameter;
-    return unsigned{record[offset]} * 256 + record[offset + 1];
+    return delayPosition(unsigned{record[offset]} * 256 + record[offset + 1], parameter);
 }
 
-void Controller::sendZ80(unsigned processor, std::uint8_t command, std::span<const std::uint8_t> data) {
+void Controller::sendZ80(unsigned processor, std::uint8_t command, std::span<const std::uint8_t> data,
+                         unsigned firstByte) {
     auto& slave = slaves[processor];
     if (slave.irqPending || slave.irqReturn >= 0 || slave.cpu.value(mailbox, 1) != 0) {
         fail("Z80 mailbox is occupied", processor);
         return;
     }
-    slave.cpu.putBytes(mailbox + 1, data);
+    slave.cpu.putBytes(mailbox + firstByte, data);
     slave.cpu.put(mailbox, command, 1);
     slave.irqPending = true;
 }
@@ -85,13 +102,10 @@ void Controller::loadDoubleDelay(const rom::Images& images) {
         setupZ80(processor, 0x08, {slot, static_cast<std::uint8_t>(value >> 8), static_cast<std::uint8_t>(value)});
     };
     const auto master = delayPresetWord(record, delayMaster);
-    const auto time = [&](unsigned parameter) { return delayTapAddress(delayPresetWord(record, parameter), master); };
-    address(0, 0x0e, time(delay1L));
-    address(1, 0x10, time(7));
-    address(0, 0x0c, time(8));
-    address(1, 0x0e, time(9));
-    address(0, 0x20, 0x0034); // Fine Delay L at the factory position
-    address(1, 0x22, 0x0034); // Fine Delay R at the factory position
+    for (unsigned tap = 0; tap < delayTapSlots.size(); ++tap)
+        address(tap % 2, delayTapSlots[tap], delayTapAddress(delayPresetWord(record, delay1L + tap), master));
+    for (unsigned processor = 0; processor < fineDelaySlots.size(); ++processor)
+        address(processor, fineDelaySlots[processor], 0x0034); // Fine Delay at the factory position
 
     coefficient(0, 0x0a, 0x06, 0x02, 0x408d);
     coefficient(1, 0x0a, 0x08, 0x02, 0x408d);
@@ -116,18 +130,83 @@ void Controller::loadDoubleDelay(const rom::Images& images) {
 }
 
 bool Controller::editDoubleDelay() {
-    if (doubleDelayMode != Lex480DoubleDelayMode::Native || current.parameter != delay1L) return false;
-    const auto master = delayPresetWord(record, delayMaster);
-    if (current.value > maxDelayWord || master > 150) return false;
+    if (doubleDelayMode != Lex480DoubleDelayMode::Native || current.parameter > delayMaster) return false;
+    const auto index = current.parameter;
+    const auto value = delayPosition(current.value, index);
+    const auto address = [this](unsigned processor, std::uint8_t slot, unsigned target) {
+        delayCommands[delayCommandCount++] = {processor, 0x07, 1, 4,
+            {slot, static_cast<std::uint8_t>(target >> 8), static_cast<std::uint8_t>(target), delayFade}};
+    };
+    const auto coefficient = [this](unsigned processor, std::uint8_t opcode, std::uint8_t slot,
+                                    std::uint8_t format, unsigned gain) {
+        // Live coefficient commands start at mailbox byte 2. Roll-off updates
+        // the adjacent filter tap in the same command.
+        const std::uint8_t size = opcode == 0x1b ? 8 : 6;
+        delayCommands[delayCommandCount++] = {processor, opcode, 2, size,
+            {slot, format, 0, 0, static_cast<std::uint8_t>(gain >> 8), static_cast<std::uint8_t>(gain),
+             static_cast<std::uint8_t>(0x10 + 2 * processor), delayFade}};
+    };
 
-    const auto address = delayTapAddress(current.value, master);
-    constexpr unsigned left = 0;
-    constexpr std::uint8_t slot = 0x0e, fade = 2;
-    const std::array<std::uint8_t, 4> tap{slot, static_cast<std::uint8_t>(address >> 8),
-                                         static_cast<std::uint8_t>(address), fade};
-    emit(cursor, -1, ParameterStart, 0, current.parameter, current.value, 2);
-    sendZ80(left, 0x07, tap);
-    waitingSlave = left;
-    nativeDelayEdit = true;
+    if (index < delay1L) {
+        constexpr std::array<std::uint8_t, 6> slots{0x1e, 0x20, 0x16, 0x18, 0x14, 0x16};
+        constexpr unsigned gainTable = 0x0a6cec;
+        const auto gain = value < 26 ? value : host.value(gainTable + value - 26, 1);
+        const std::uint8_t format = index < 2 ? 0x82 : 0x02; // DRY uses the ADC input.
+        coefficient(index % 2, 0x09, slots[index], format, gain << 8);
+    } else if (index < firstFineDelay || index == delayMaster) {
+        const auto master = delayPresetWord(record, delayMaster);
+        const auto tap = [&](unsigned line) {
+            const auto time = delayPresetWord(record, delay1L + line);
+            address(line % 2, delayTapSlots[line], delayTapAddress(time, master));
+        };
+        if (index == delayMaster) {
+            for (unsigned line = 0; line < delayTapSlots.size(); ++line) tap(line);
+        } else {
+            tap(index - delay1L);
+        }
+    } else if (index < firstDelayFeedback) {
+        const auto processor = index - firstFineDelay;
+        address(processor, fineDelaySlots[processor], 0x34 - value);
+    } else if (index < firstDelayPan) {
+        constexpr std::array<unsigned, 4> processors{0, 1, 1, 0};
+        constexpr std::array<std::uint8_t, 4> slots{0x06, 0x08, 0x0a, 0x08};
+        const auto line = index - firstDelayFeedback;
+        const auto magnitude = value < 99 ? 99 - value : value - 99;
+        const std::uint8_t format = value < 99 ? 0x22 : 0x02;
+        coefficient(processors[line], 0x09, slots[line], format, 661 * magnitude);
+    } else if (index < firstDelayRolloff) {
+        // Interpolate the two original nine-point gain curves toward zero.
+        constexpr std::array<unsigned, 2> panTables{0x0a6c6a, 0x0a6c7c};
+        const auto panGain = [this, value](unsigned table) {
+            if (value == 112) return host.value(table + 16, 2);
+            const auto entry = table + 2 * (value / 14);
+            const auto start = static_cast<int>(host.value(entry, 2));
+            const auto end = static_cast<int>(host.value(entry + 2, 2));
+            return static_cast<unsigned>(start + (end - start) * static_cast<int>(value % 14) / 14);
+        };
+        const bool left = index == firstDelayPan;
+        coefficient(1, 0x0b, left ? 0x1e : 0x1c, 0x02, panGain(panTables[1]));
+        coefficient(0, 0x0b, left ? 0x1a : 0x1c, 0x02, panGain(panTables[0]));
+    } else {
+        const auto processor = index - firstDelayRolloff;
+        coefficient(processor, 0x1b, static_cast<std::uint8_t>(0x12 + 2 * processor), 0x02,
+                    std::max(1u, value) << 10);
+    }
+
+    emit(cursor, -1, ParameterStart, 0, index, current.value, 2);
+    advanceDoubleDelayEdit();
     return true;
+}
+
+void Controller::advanceDoubleDelayEdit() {
+    if (nextDelayCommand == delayCommandCount) {
+        nextDelayCommand = delayCommandCount = 0;
+        editing = false;
+        emit(cursor, -1, ParameterDone, 0, current.parameter, current.value, 2);
+        return;
+    }
+
+    const auto& message = delayCommands[nextDelayCommand++];
+    sendZ80(message.processor, message.opcode, std::span(message.data).first(message.size), message.firstByte);
+    waitingSlave = message.processor;
 }

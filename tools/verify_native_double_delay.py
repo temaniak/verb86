@@ -15,6 +15,33 @@ class RomImages(ct.Structure):
     _fields_ = [("host", ct.c_uint8 * 0xa0000), ("z80", ct.c_uint8 * 0xb00)]
 
 
+# V4.10 word order, an audible edit, the last LARC position and the expected
+# (Z80, opcode) pairs for each edit.
+FADERS = (
+    ("dry_l", 80, 106, ((0, 0x09),)),
+    ("dry_r", 93, 106, ((1, 0x09),)),
+    ("level_1_l", 80, 106, ((0, 0x09),)),
+    ("level_2_r", 79, 106, ((1, 0x09),)),
+    ("level_3_l", 106, 106, ((0, 0x09),)),
+    ("level_4_r", 106, 106, ((1, 0x09),)),
+    ("delay_1_l", 345, 16363, ((0, 0x07),)),
+    ("delay_2_r", 720, 16363, ((1, 0x07),)),
+    ("delay_3_l", 2400, 16363, ((0, 0x07),)),
+    ("delay_4_r", 4800, 16363, ((1, 0x07),)),
+    ("fine_l", 12, 49, ((0, 0x07),)),
+    ("fine_r", 25, 49, ((1, 0x07),)),
+    ("feedback_1_l", 149, 198, ((0, 0x09),)),
+    ("feedback_2_r", 54, 198, ((1, 0x09),)),
+    ("feedback_3_l_to_r", 99, 198, ((1, 0x09),)),
+    ("feedback_4_r_to_l", 99, 198, ((0, 0x09),)),
+    ("pan_l", 56, 112, ((1, 0x0b), (0, 0x0b))),
+    ("pan_r", 56, 112, ((1, 0x0b), (0, 0x0b))),
+    ("rolloff_l", 10, 63, ((0, 0x1b),)),
+    ("rolloff_r", 10, 63, ((1, 0x1b),)),
+    ("master", 100, 150, ((0, 0x07), (1, 0x07), (0, 0x07), (1, 0x07))),
+)
+
+
 class DoubleDelay:
     def __init__(self, binary, resources, rom_dir):
         self.lib = load_library(binary)
@@ -77,7 +104,7 @@ class DoubleDelay:
             count = ct.c_uint()
             events = self.lib.lex480_controller_events(board, ct.byref(count))
             ordered_events.extend((e.tick, e.slave, e.kind, e.pc, e.address, e.value, e.size)
-                                  for e in events[:count.value] if e.kind in (0, 3, 4))
+                                  for e in events[:count.value] if e.kind in (0, 1, 3, 4, 11))
         return pcm, ordered_events, host_instructions
 
 
@@ -86,7 +113,8 @@ def check(effect):
     hit = 8192
     impulse = np.zeros((frames, 2), dtype=np.int32)
     impulse[hit] = [32768, 24576]
-    noise = np.random.default_rng(480).integers(-16000, 16000, (frames, 2), dtype=np.int32)
+    long_noise = np.random.default_rng(480).integers(-16000, 16000, (2 * frames, 2), dtype=np.int32)
+    noise = long_noise[:frames]
     single = [(2085, 6, 345)]
     scenarios = [
         ("factory", impulse, []),
@@ -95,15 +123,30 @@ def check(effect):
         ("queued_edits", noise, [(2085, 6, 999), (2085, 6, 601), (2160, 6, 400), (12000, 6, 313)]),
         ("master_fine_limits", noise, [(1000, 20, 1), (4500, 10, 49), (9000, 6, 997),
                                        (11005, 6, 0), (15000, 20, 150), (21037, 6, 16363)]),
+        ("delay_saturation", long_noise, [(983, 20, 54), (2205, 6, 15734),
+                                          (3500, 20, 53), (5201, 7, 15887),
+                                          (6000, 20, 52), (7805, 8, 16043),
+                                          (9000, 20, 51), (10901, 9, 16202)]),
+        ("mixed_edits", noise, [(2085, 20, 57), (2085, 16, 29), (2086, 19, 62),
+                               (2090, 11, 35), (2092, 14, 11), (2092, 5, 42),
+                               (3205, 7, 714), (3217, 0, 25), (4530, 17, 255)]),
     ]
+    fader_irqs = {}
+    for parameter, (name, value, limit, irqs) in enumerate(FADERS):
+        edits = [(2085, parameter, value), (36021, parameter, 0), (38517, parameter, limit),
+                 (41099, parameter, 0x7fff), (43829, parameter, 0xffff)]
+        scenarios.append((name, noise, edits))
+        fader_irqs[name] = irqs * len(edits)
     with effect.open(False) as rom, effect.open(True) as native:
         pages = list(effect.pages(rom))
         if pages != list(effect.pages(native)):
             raise ValueError("The Z80 loader built different WCS pages")
     report = {"sample_rate": 48000, "wcs_sha256": [sha256(p).hexdigest() for p in pages], "checks": []}
 
-    for name, signal, changes in scenarios:
-        for block in (128, 256):
+    for block in (128, 256):
+        with effect.open(False) as rom:
+            baseline, _, _ = effect.render(rom, noise, [], block)
+        for name, signal, changes in scenarios:
             with effect.open(False) as rom, effect.open(True) as native:
                 ref, ref_events, ref_count = effect.render(rom, signal, changes, block)
                 pcm, events, count = effect.render(native, signal, changes, block)
@@ -112,13 +155,22 @@ def check(effect):
                 raise ValueError(f"{name}/{block}: PCM differs from ROM at frame {different[0]}")
             if events != ref_events:
                 raise ValueError(f"{name}/{block}: ordered Z80 writes or IRQ differs from ROM")
-            irqs = [(event[1], event[5]) for event in events if event[2] == 3]
-            if changes == single and (irqs != [(0, 7)] or count >= ref_count):
+            irqs = tuple((event[1], event[5]) for event in events if event[2] == 3)
+            if changes == single and (irqs != ((0, 7),) or count >= ref_count):
                 raise ValueError(f"{name}/{block}: expected one native delay command")
             row = {"scenario": name, "block": block, "frames": len(pcm),
                    "z80_events": len(events), "mailbox_irqs": len(irqs),
                    "host_instructions": {"rom_larc": ref_count, "native": count},
                    "pcm_sha256": sha256(pcm.tobytes()).hexdigest()}
+            if name in fader_irqs:
+                if irqs != fader_irqs[name] or count >= ref_count:
+                    raise ValueError(f"{name}/{block}: expected the native LARC command sequence")
+                stop = changes[1][0]
+                changed_frames = int(np.count_nonzero(np.any(pcm[:stop] != baseline[:stop], axis=1)))
+                if changed_frames == 0:
+                    raise ValueError(f"{name}/{block}: the first edit did not change the PCM")
+                row["parameter"] = changes[0][1]
+                row["changed_frames_after_first_edit"] = changed_frames
             if name in ("factory", "left_time"):
                 delays = [int(np.flatnonzero(pcm[hit:, c])[0]) for c in range(2)]
                 row["first_echo_frames_from_input"] = delays

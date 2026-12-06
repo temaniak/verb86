@@ -33,6 +33,10 @@ constexpr unsigned maxEdits = 16;
 constexpr unsigned maxEvents = maxFrames * words;
 constexpr unsigned mailbox = 0x1d00;
 constexpr unsigned delay1L = 6;
+constexpr unsigned firstFineDelay = 10;
+constexpr unsigned firstDelayFeedback = 12;
+constexpr unsigned firstDelayPan = 16;
+constexpr unsigned firstDelayRolloff = 18;
 constexpr unsigned delayMaster = 20;
 constexpr unsigned maxDelayWord = 16363;
 constexpr unsigned sentinel = 0xdead0;
@@ -328,10 +332,12 @@ private:
     std::uint64_t nextTimerTick() const noexcept { return 7665 + (191616 * irqNumber + 24) / 25; }
     void capturePeaks(const std::uint32_t* input, unsigned boundary, bool before);
     void loadDoubleDelay(const rom::Images& images);
-    void sendZ80(unsigned machine, std::uint8_t command, std::span<const std::uint8_t> data);
-    void setupZ80(unsigned machine, std::uint8_t command, std::initializer_list<std::uint8_t> data = {});
-    void settleZ80(unsigned machine);
+    void sendZ80(unsigned processor, std::uint8_t command, std::span<const std::uint8_t> data,
+                 unsigned firstByte = 1);
+    void setupZ80(unsigned processor, std::uint8_t command, std::initializer_list<std::uint8_t> data = {});
+    void settleZ80(unsigned processor);
     bool editDoubleDelay();
+    void advanceDoubleDelayEdit();
     void queueEdit(const Lex480Edit&);
     void pumpHost();
     void publishHostBus();
@@ -376,8 +382,15 @@ private:
     } freeze;
     bool inFreeze = false;
     bool markSingleEdit = false;
-    bool nativeDelayEdit = false;
     std::optional<Lex480DoubleDelayMode> doubleDelayMode;
+    struct DelayCommand {
+        unsigned processor;
+        std::uint8_t opcode, firstByte, size;
+        std::array<std::uint8_t, 8> data;
+    };
+    // Master is the longest edit, with four consecutive tap updates.
+    std::array<DelayCommand, 4> delayCommands{};
+    unsigned nextDelayCommand = 0, delayCommandCount = 0;
     std::vector<std::uint8_t> record;
     std::array<AdcGates, maxFrames + 4> adcGates{};
     std::array<unsigned, 2> peak{};
@@ -915,14 +928,11 @@ void Controller::pumpHost() {
     const auto cpuStart = profiling ? threadNanos() : 0;
     if (waitingSlave >= 0) {
         waitingSlave = -1;
-        if (nativeDelayEdit) {
-            nativeDelayEdit = false;
-            editing = false;
-            emit(cursor, -1, ParameterDone, 0, current.parameter, current.value, 2);
+        if (delayCommandCount) {
+            advanceDoubleDelayEdit();
             return;
-        } else {
-            returnHost(0);
         }
+        returnHost(0);
     }
     if (!editing) {
         current = editQueue[editHead];
@@ -943,7 +953,8 @@ void Controller::pumpHost() {
                 record[offset + 1] = static_cast<std::uint8_t>(current.value);
             }
             if (editDoubleDelay()) return;
-            const bool delayLarc = doubleDelayMode == Lex480DoubleDelayMode::RomLarc && current.parameter == delay1L;
+            const bool delayLarc = doubleDelayMode == Lex480DoubleDelayMode::RomLarc &&
+                current.parameter <= delayMaster;
             const bool randomInfinite = host.value(0xbe70, 2) == 0x67 &&
                 (freeze.live || host.value(0xbb3a, 2) == 64 || (current.parameter == 2 && current.value == 64));
             if (pitchBoard || dopplerBoard || masteringFamily || randomInfinite || delayLarc) {
