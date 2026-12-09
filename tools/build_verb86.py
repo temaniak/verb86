@@ -12,6 +12,7 @@ import tempfile
 
 SOURCE = Path(__file__).resolve().parents[1]
 REFERENCE_BUNDLE = "Lexicon480LProbe.component"
+VERB86_VERSION = (1, 14, 1)
 
 
 def verified_reference(reference):
@@ -60,11 +61,13 @@ def build(reference, stage, juce, out, build_dir=None, smooth_delay_addresses=Fa
         subprocess.run(["strip", "-S", "-x", executable], check=True)
         shutil.copytree(contents / "Resources", target / "Resources", symlinks=True)
         shutil.copy2(SOURCE / "native/Departure-Mono-OFL.txt", target / "Resources/Departure-Mono-OFL.txt")
+        major, minor, patch = VERB86_VERSION
+        version = f"{major}.{minor}.{patch}"
         info.update(CFBundleName="verb86", CFBundleDisplayName="verb86", CFBundleExecutable="verb86",
-                    CFBundleIdentifier="com.nkstuff.verb86", CFBundleShortVersionString="1.14.0",
-                    CFBundleVersion="1.14.0")
+                    CFBundleIdentifier="com.nkstuff.verb86", CFBundleShortVersionString=version,
+                    CFBundleVersion=version)
         info["AudioComponents"][0].update(name="NK Stuff: verb86", manufacturer="NkSf", subtype="Vb86",
-                                         version=0x010e00)
+                                         version=(major << 16) | (minor << 8) | patch)
         (target / "Info.plist").write_bytes(plistlib.dumps(info))
         subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
         subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)

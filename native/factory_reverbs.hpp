@@ -16,6 +16,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -63,7 +64,7 @@ public:
                p == kAudioUnitProperty_Latency;
     }
     OSStatus add(AudioUnitPropertyID p, AudioUnitPropertyListenerProc proc, void* context) {
-        if (!proc || !dependsOnPreset(p)) return kAudioUnitErr_InvalidProperty;
+        if (!proc) return kAudioUnitErr_InvalidPropertyValue;
         std::lock_guard lock(guard);
         try {
             auto next = list ? std::make_shared<std::vector<Entry>>(*list) : std::make_shared<std::vector<Entry>>();
@@ -85,16 +86,19 @@ public:
         } catch (const std::bad_alloc&) { return kAudio_MemFullError; }
         return noErr;
     }
-    void changed(AudioUnit unit) {
+    void changed(AudioUnit unit, std::optional<AudioUnitPropertyID> property = std::nullopt,
+                 AudioUnitScope scope = kAudioUnitScope_Global) {
         std::shared_ptr<const std::vector<Entry>> listeners;
         {
             std::lock_guard lock(guard);
             listeners = list;
         }
         if (!listeners) return;
-        for (const auto& e : *listeners)
-            e.proc(e.context, unit, e.property, kAudioUnitScope_Global,
+        for (const auto& e : *listeners) {
+            if (property ? e.property != *property : !dependsOnPreset(e.property)) continue;
+            e.proc(e.context, unit, e.property, scope,
                    e.property == kAudioUnitProperty_ParameterValueStrings ? larc::program : 0);
+        }
     }
 };
 

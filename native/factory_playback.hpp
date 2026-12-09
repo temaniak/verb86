@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <utility>
 
 namespace lex480::playback {
@@ -29,6 +30,14 @@ struct ProgramState {
     bool first = true;
     std::uint64_t token = 0;
     std::array<unsigned, larc::controls.size()> applied{};
+#ifdef LEX480_FACTORY_REVERBS
+    std::array<unsigned, parameters.size()> faderIds{};
+    unsigned faderCount = 0;
+
+    std::span<const unsigned> renderFaders() const noexcept { return {faderIds.data(), faderCount}; }
+#else
+    std::span<const unsigned> renderFaders() const noexcept { return parameters; }
+#endif
 };
 struct ScheduledEdit {
     unsigned offset, parameter, value, machine;
@@ -164,7 +173,17 @@ struct Playback {
 
     void resetApplied(unsigned machine) noexcept {
         auto& board = boards[machine];
+#ifdef LEX480_FACTORY_REVERBS
+        board.faderCount = 0;
+        // Keep the original LARC order when several edits enter the queue together.
+        for (auto id : parameters) {
+            if (id == program || !factory::Bank::hasFader(larc::controls[id], machine, board.token)) continue;
+            board.faderIds[board.faderCount++] = id;
+            board.applied[id] = factoryWord(machine, id, board.token);
+        }
+#else
         for (auto id : parameters) board.applied[id] = factoryWord(machine, id, board.token);
+#endif
     }
 
     void clearAudio() noexcept {
@@ -420,13 +439,11 @@ bool renderMachine(Unit& unit, unsigned machine, const Settings& settings,
     std::array<Lex480Edit, maxEdits> edits;
     unsigned editCount = 0;
     const unsigned capacity = std::min(maxEdits, lex480_controller_edit_space(board.engine));
-    for (auto id : parameters) {
-        if (id == program || editCount == capacity) continue;
+    for (auto id : board.renderFaders()) {
+        if (editCount == capacity) break;
         const auto& c = larc::controls[id];
-#ifdef LEX480_FACTORY_REVERBS
-        if (!factory::Bank::hasFader(c, machine, board.token)) continue;
-#else
-        if (c.board != machine) continue;
+#ifndef LEX480_FACTORY_REVERBS
+        if (id == program || c.board != machine) continue;
 #endif
         const auto value = settings[id];
         if (value != board.applied[id]) {
@@ -502,7 +519,7 @@ bool renderAudio(Unit& unit, unsigned frames, Configuration mode) {
     for (unsigned b = 0; b < unit.boards.size(); ++b) {
         const auto& board = unit.boards[b];
         const bool current = board.token == unit.tokenForMachine(b);
-        for (auto id : parameters)
+        for (auto id : board.renderFaders())
             if (id != program) settings[b][id] = current ? unit.word(b, id, board.token) : board.applied[id];
     }
     if (mode != unit.renderedMode) {
@@ -585,10 +602,11 @@ struct OutputFrame {
 
 template<typename Unit>
 OutputFrame mixOutput(Unit& unit, Routing route, bool hasAuxBus, bool killDry, unsigned index,
-                      float left, float right) noexcept {
+                      float left, float right, bool bypass = false) noexcept {
     auto dry = unit.delayedDry(left, right, route.mode);
-    if (killDry) dry = {};
     const auto wet = unit.outputMix.next(unit.wetByFrame[index]);
+    if (bypass) return {dry, dry};
+    if (killDry) dry = {};
     if (wet == 0.0f) return {dry, dry};
     const auto blend = [wet](float direct, float effect) {
         return wet == 1.0f ? effect : direct * (1.0f - wet) + effect * wet;

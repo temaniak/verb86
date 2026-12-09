@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <numbers>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -31,7 +32,22 @@ struct StereoOutput {
     }
 };
 
-class HostSampleRate {
+struct MonoInput {
+    const float* samples;
+    std::array<float, 1> operator[](unsigned i) const noexcept { return {samples[i]}; }
+};
+
+struct MonoOutput {
+    float* samples;
+    void write(unsigned i, std::array<float, 1> sample) const noexcept { samples[i] = sample[0]; }
+};
+
+template<unsigned OutputChannels>
+class SampleRateBridge {
+    static_assert(OutputChannels == 1 || OutputChannels == 2);
+    using OutputFrame = std::array<float, OutputChannels>;
+    using OutputSource = std::conditional_t<OutputChannels == 1, MonoInput, StereoInput>;
+    using OutputDestination = std::conditional_t<OutputChannels == 1, MonoOutput, StereoOutput>;
     // Both conversions use the same integer clock. Sessions at fractional
     // rates, such as 47.952 kHz pull-down, retain phase across render slices.
     static constexpr std::uint64_t ticksPerHz = 100000;
@@ -64,11 +80,13 @@ class HostSampleRate {
         bool native() const noexcept { return enginePeriod == hostPeriod; }
     };
 
+    template<unsigned Channels>
     class SincFilter {
+        using Frame = std::array<float, Channels>;
         static constexpr unsigned phases = 256;
         unsigned taps = 0, write = 0, historySize = 0;
         std::vector<float> coefficients;
-        std::vector<StereoFrame> history;
+        std::vector<Frame> history;
 
     public:
         void prepare(unsigned radius, double ratio, unsigned lookback = 0) {
@@ -94,35 +112,36 @@ class HostSampleRate {
             }
         }
 
-        void reset(StereoFrame fill = {}) noexcept {
+        void reset(Frame fill = {}) noexcept {
             std::fill(history.begin(), history.end(), fill);
             write = 0;
         }
 
-        void push(StereoFrame sample) noexcept {
-            // Mirror the ring so a stereo convolution always reads one span.
+        void push(Frame sample) noexcept {
+            // Mirror the ring so a convolution always reads one span.
             history[write] = history[write + historySize] = sample;
             if (++write == historySize) write = 0;
         }
 
-        StereoFrame read(double fraction, unsigned lookback = 0) const noexcept {
+        Frame read(double fraction, unsigned lookback = 0) const noexcept {
             const double phase = fraction * phases;
             const unsigned index = std::min(static_cast<unsigned>(phase), phases - 1);
             const float blend = static_cast<float>(phase - index);
             const auto* kernel = coefficients.data() + index * taps;
             const auto* samples = history.data() + (write + historySize - taps - lookback);
-            StereoFrame result{};
+            Frame result{};
             for (unsigned i = 0; i < taps; ++i) {
                 const float weight = kernel[i] + blend * (kernel[taps + i] - kernel[i]);
                 result[0] += samples[i][0] * weight;
-                result[1] += samples[i][1] * weight;
+                if constexpr (Channels == 2) result[1] += samples[i][1] * weight;
             }
             return result;
         }
     };
 
     Timing timing;
-    SincFilter inputFilter, outputFilter;
+    SincFilter<2> inputFilter;
+    SincFilter<OutputChannels> outputFilter;
     std::uint64_t nextEngineSample = hostPeriod;
     std::vector<StereoFrame> dry;
     unsigned dryWrite = 0;
@@ -148,7 +167,8 @@ public:
     void prepare(double rate) {
         const Timing next(rate);
         if (next.enginePeriod != timing.enginePeriod || dry.empty()) {
-            SincFilter nextInput, nextOutput;
+            SincFilter<2> nextInput;
+            SincFilter<OutputChannels> nextOutput;
             if (!next.native()) {
                 const double ratio = static_cast<double>(next.enginePeriod) / hostPeriod;
                 nextInput.prepare(next.inputRadius, 1 / ratio);
@@ -172,7 +192,7 @@ public:
         dryWrite = 0;
     }
 
-    void primeOutput(StereoFrame initial) noexcept { outputFilter.reset(initial); }
+    void primeOutput(OutputFrame initial) noexcept { outputFilter.reset(initial); }
 
     std::int64_t eventTime(unsigned hostOffset) const noexcept {
         if (timing.native()) return hostOffset;
@@ -216,7 +236,7 @@ public:
         return generated;
     }
 
-    void convertOutput(StereoInput src, StereoOutput out, unsigned begin, unsigned count, unsigned engineDelay) noexcept {
+    void convertOutput(OutputSource src, OutputDestination out, unsigned begin, unsigned count, unsigned engineDelay) noexcept {
         if (timing.native()) {
             for (unsigned i = 0; i < count; ++i) out.write(begin + i, src[i]);
             return;
@@ -250,4 +270,7 @@ public:
         return saved;
     }
 };
+
+using HostSampleRate = SampleRateBridge<2>;
+using GainSampleRate = SampleRateBridge<1>;
 } // namespace lex480::au_rate

@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <new>
 
 namespace {
@@ -63,6 +64,7 @@ static_assert(offsetof(AudioBuffers, buffers) == offsetof(AudioBufferList, mBuff
 static_assert(std::atomic<unsigned>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 static_assert(std::atomic<AURenderCallbackStruct>::is_always_lock_free);
+static_assert(std::atomic<AudioUnitConnection>::is_always_lock_free);
 
 AudioStreamBasicDescription format(bool planar = true, double rate = sampleRate) {
     const UInt32 flags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked |
@@ -79,9 +81,81 @@ bool validFormat(AudioStreamBasicDescription proposed) {
            proposed.mChannelsPerFrame == expected.mChannelsPerFrame && proposed.mBitsPerChannel == expected.mBitsPerChannel;
 }
 
+#ifdef LEX480_FACTORY_REVERBS
+class UserPreset {
+    mutable std::mutex guard;
+    AUPreset preset{};
+    std::array<std::uint64_t, 2> selections{};
+
+    static std::array<std::uint64_t, 2> selectedPrograms(const factory::Bank& bank) {
+        return {bank.desired(0), bank.desired(1)};
+    }
+
+public:
+    ~UserPreset() { if (preset.presetName) CFRelease(preset.presetName); }
+
+    void set(AUPreset next, const factory::Bank& bank) {
+        if (next.presetName) CFRetain(next.presetName);
+        const std::lock_guard lock(guard);
+        if (preset.presetName) CFRelease(preset.presetName);
+        preset = next;
+        selections = selectedPrograms(bank);
+    }
+
+    AUPreset copy(const factory::Bank& bank) const {
+        const std::lock_guard lock(guard);
+        if (!preset.presetName || selections != selectedPrograms(bank)) return {};
+        CFRetain(preset.presetName);
+        return preset;
+    }
+};
+#endif
+
+class RenderNotifications {
+    std::array<std::atomic<AURenderCallbackStruct>, 16> listeners{};
+    std::atomic<unsigned> count{0};
+
+public:
+    OSStatus add(AURenderCallback proc, void* context) noexcept {
+        if (!proc) return kAudioUnitErr_InvalidPropertyValue;
+        for (const auto& entry : listeners) {
+            const auto listener = entry.load(std::memory_order_acquire);
+            if (listener.inputProc == proc && listener.inputProcRefCon == context) return noErr;
+        }
+        for (auto& entry : listeners) {
+            AURenderCallbackStruct empty{};
+            if (entry.compare_exchange_strong(empty, {proc, context})) {
+                count.fetch_add(1, std::memory_order_release);
+                return noErr;
+            }
+        }
+        return kAudio_MemFullError;
+    }
+
+    void remove(AURenderCallback proc, void* context) noexcept {
+        for (auto& entry : listeners) {
+            auto listener = entry.load(std::memory_order_acquire);
+            if (listener.inputProc == proc && listener.inputProcRefCon == context && listener.inputProc &&
+                entry.compare_exchange_strong(listener, {}))
+                count.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    void call(AudioUnitRenderActionFlags flags, const AudioTimeStamp* timestamp,
+              UInt32 bus, UInt32 frames, AudioBufferList* buffers) const noexcept {
+        if (!count.load(std::memory_order_acquire)) return;
+        for (const auto& entry : listeners) {
+            const auto listener = entry.load(std::memory_order_acquire);
+            if (listener.inputProc) listener.inputProc(listener.inputProcRefCon, &flags, timestamp, bus, frames, buffers);
+        }
+    }
+};
+
 struct AUHost {
     AudioComponentPlugInInterface interface;
     std::atomic<AURenderCallbackStruct> pull{AURenderCallbackStruct{}};
+    std::atomic<AudioUnitConnection> connection{AudioUnitConnection{}};
+    RenderNotifications renderNotifications;
     AudioStreamBasicDescription input = format();
     std::array<AudioStreamBasicDescription, 2> output{format(), format()};
     UInt32 limit = maxFrames;
@@ -91,11 +165,14 @@ struct AUHost {
     UInt32 cachedFrames = 0;
     std::array<float, 2 * maxHostFrames> inputSamples;
     std::array<std::array<float, 2 * maxHostFrames>, 2> outputSamples, renderCache;
-    std::array<std::array<float, 2 * maxFrames>, 4> bridge;
-    std::array<float, 2 * maxFrames> hostGain;
-    lex480::au_rate::HostSampleRate mainRate, auxRate, gainRate;
+    std::array<std::array<float, 2 * maxFrames>, 3> bridge;
+    std::array<float, maxFrames> engineGain, hostGain;
+    lex480::au_rate::HostSampleRate mainRate, auxRate;
+    lex480::au_rate::GainSampleRate gainRate;
 #ifdef LEX480_FACTORY_REVERBS
     factory::Observers observers;
+    UserPreset userPreset;
+    std::atomic<bool> bypassed{false};
     AudioUnit owner = nullptr;
     std::atomic<pthread_t> rendering{nullptr};
     void notify() { observers.changed(owner); }
@@ -103,6 +180,21 @@ struct AUHost {
 };
 using Unit = lex480::playback::Playback<AUHost>;
 static_assert(offsetof(Unit, host) == 0 && offsetof(AUHost, interface) == 0);
+
+OSStatus pullConnectedUnit(void* ref, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp,
+                           UInt32, UInt32 frames, AudioBufferList* input) {
+    const auto connection = static_cast<AUHost*>(ref)->connection.load(std::memory_order_acquire);
+    return AudioUnitRender(connection.sourceAudioUnit, flags, timestamp, connection.sourceOutputNumber, frames, input);
+}
+
+OSStatus addRenderNotify(void* instance, AURenderCallback proc, void* context) {
+    return static_cast<Unit*>(instance)->host.renderNotifications.add(proc, context);
+}
+
+OSStatus removeRenderNotify(void* instance, AURenderCallback proc, void* context) {
+    static_cast<Unit*>(instance)->host.renderNotifications.remove(proc, context);
+    return noErr;
+}
 
 OSStatus open(void* instance, AudioComponentInstance owner) {
 #ifdef LEX480_FACTORY_REVERBS
@@ -172,7 +264,7 @@ OSStatus initialize(void* instance) {
         unit.host.gainRate.prepare(hostRate);
 #ifdef LEX480_FACTORY_REVERBS
         const float initialDry = 1.0f - static_cast<float>(unit.wetMix.load(std::memory_order_relaxed)) / larc::fullWet;
-        unit.host.gainRate.primeOutput({initialDry, initialDry});
+        unit.host.gainRate.primeOutput({initialDry});
 #endif
         Dl_info image{};
         if (!dladdr(reinterpret_cast<const void*>(&initialize), &image) || !image.dli_fname)
@@ -215,6 +307,14 @@ OSStatus initialize(void* instance) {
 
 bool global(AudioUnitScope scope) { return scope == kAudioUnitScope_Global; }
 bool bus(AudioUnitScope scope) { return scope == kAudioUnitScope_Input || scope == kAudioUnitScope_Output; }
+
+unsigned auParameterWord(const Unit& unit, unsigned machine, unsigned id, float value) noexcept {
+#ifdef LEX480_FACTORY_REVERBS
+    if (id == program && value >= 0.0f && value <= static_cast<float>(factory::presets.size() - 1))
+        value = std::round(value);
+#endif
+    return parameterWord(unit, machine, id, value);
+}
 
 constexpr std::array<AUDependentParameter, 2> hallDependents{{
     {kAudioUnitScope_Global, larc::rtMid}, {kAudioUnitScope_Global, larc::spread}}};
@@ -264,6 +364,9 @@ OSStatus propertyInfo(void* instance, AudioUnitPropertyID property, AudioUnitSco
     case kAudioUnitProperty_PresentPreset:
         if (global(scope)) { bytes = sizeof(AUPreset); write = true; }
         break;
+    case kAudioUnitProperty_BypassEffect:
+        if (global(scope)) { bytes = sizeof(UInt32); write = true; }
+        break;
     case kAudioUnitProperty_CocoaUI:
         if (global(scope)) bytes = sizeof(AudioUnitCocoaViewInfo);
         break;
@@ -290,6 +393,9 @@ OSStatus propertyInfo(void* instance, AudioUnitPropertyID property, AudioUnitSco
             write = true;
         }
         break;
+    case kAudioUnitProperty_MakeConnection:
+        if (scope == kAudioUnitScope_Input || global(scope)) { bytes = sizeof(AudioUnitConnection); write = true; }
+        break;
     case kAudioUnitProperty_SampleRate:
         if (bus(scope) || global(scope)) { bytes = sizeof(Float64); write = true; }
         break;
@@ -310,7 +416,7 @@ OSStatus propertyInfo(void* instance, AudioUnitPropertyID property, AudioUnitSco
         if (global(scope)) bytes = sizeof(UInt32);
         break;
     case kAudioUnitProperty_SupportedNumChannels:
-        if (global(scope)) bytes = 2 * sizeof(AUChannelInfo);
+        if (global(scope)) bytes = unit.host.outputCount * sizeof(AUChannelInfo);
         break;
     case kAudioUnitProperty_Latency:
     case kAudioUnitProperty_TailTime:
@@ -388,6 +494,15 @@ OSStatus copyProperty(void* data, UInt32* size, const T& value) {
 }
 
 #ifdef LEX480_FACTORY_REVERBS
+AUPreset copyPresentPreset(const Unit& unit) {
+    const auto custom = unit.host.userPreset.copy(unit.bank);
+    if (custom.presetName) return custom;
+    const auto machine = unit.editorMachine();
+    const auto preset = factory::presets[factory::Bank::index(machine, unit.bank.desired(machine))].au;
+    CFRetain(preset.presetName);
+    return preset;
+}
+
 CFDictionaryRef savedClassInfo(const Unit& unit) {
     const auto state = saveSession(unit);
     const auto dictionary = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
@@ -406,9 +521,15 @@ CFDictionaryRef savedClassInfo(const Unit& unit) {
         CFDictionarySetValue(dictionary, key, number);
         CFRelease(number);
     }
-    const auto machine = unit.editorMachine();
-    const auto& preset = factory::presets[factory::Bank::index(machine, unit.bank.desired(machine))];
-    CFDictionarySetValue(dictionary, CFSTR(kAUPresetNameKey), preset.au.presetName);
+    const auto preset = copyPresentPreset(unit);
+    CFDictionarySetValue(dictionary, CFSTR(kAUPresetNameKey), preset.presetName);
+    CFRelease(preset.presetName);
+    if (preset.presetNumber < 0) {
+        const auto number = CFNumberCreate(nullptr, kCFNumberSInt32Type, &preset.presetNumber);
+        if (!number) { CFRelease(dictionary); return nullptr; }
+        CFDictionarySetValue(dictionary, CFSTR(kAUPresetNumberKey), number);
+        CFRelease(number);
+    }
     return dictionary;
 }
 
@@ -416,10 +537,22 @@ bool restoreClassInfo(Unit& unit, CFDictionaryRef dictionary) {
     if (!dictionary || CFGetTypeID(dictionary) != CFDictionaryGetTypeID()) return false;
     const auto blob = CFDictionaryGetValue(dictionary, CFSTR(kAUPresetDataKey));
     if (!blob || CFGetTypeID(blob) != CFDataGetTypeID()) return false;
+    AUPreset preset{};
+    if (const auto number = CFDictionaryGetValue(dictionary, CFSTR(kAUPresetNumberKey))) {
+        if (CFGetTypeID(number) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(static_cast<CFNumberRef>(number), kCFNumberSInt32Type, &preset.presetNumber)) return false;
+        if (preset.presetNumber < 0) {
+            const auto name = CFDictionaryGetValue(dictionary, CFSTR(kAUPresetNameKey));
+            if (!name || CFGetTypeID(name) != CFStringGetTypeID()) return false;
+            preset.presetName = static_cast<CFStringRef>(name);
+        }
+    }
     const auto data = static_cast<CFDataRef>(blob);
     Session state;
-    return decodeSession(state, CFDataGetBytePtr(data), static_cast<std::size_t>(CFDataGetLength(data))) &&
-        restoreSession(unit, state);
+    if (!decodeSession(state, CFDataGetBytePtr(data), static_cast<std::size_t>(CFDataGetLength(data))) ||
+        !restoreSession(unit, state)) return false;
+    unit.host.userPreset.set(preset, unit.bank);
+    return true;
 }
 #endif
 
@@ -498,12 +631,11 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         return list ? copyProperty(data, size, list) : OSStatus{kAudio_MemFullError};
     }
     case kAudioUnitProperty_PresentPreset: {
-        const auto board = unit.word(program);
-        const auto& preset = factory::presets[factory::Bank::index(board, unit.bank.desired(board))].au;
-        const auto status = copyProperty(data, size, preset);
-        if (!status) CFRetain(preset.presetName);
-        return status;
+        if (!data || !size || *size < sizeof(AUPreset)) return kAudioUnitErr_InvalidPropertyValue;
+        return copyProperty(data, size, copyPresentPreset(unit));
     }
+    case kAudioUnitProperty_BypassEffect:
+        return copyProperty(data, size, UInt32{unit.host.bypassed.load(std::memory_order_relaxed)});
 #endif
     case kAudioUnitProperty_StreamFormat:
         return copyProperty(data, size, scope == kAudioUnitScope_Input ? unit.host.input : unit.host.output[element]);
@@ -515,9 +647,16 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     case kAudioUnitProperty_ElementName:
         return copyProperty(data, size, static_cast<CFStringRef>(CFRetain(element == 0 ? CFSTR("Main") : CFSTR("Aux"))));
     case kAudioUnitProperty_MaximumFramesPerSlice: return copyProperty(data, size, unit.host.limit);
-    case kAudioUnitProperty_SetRenderCallback: return copyProperty(data, size, unit.host.pull.load(std::memory_order_acquire));
+    case kAudioUnitProperty_SetRenderCallback: {
+        const auto pull = unit.host.pull.load(std::memory_order_acquire);
+        const AURenderCallback connection = pullConnectedUnit;
+        return copyProperty(data, size, pull.inputProc == connection ? AURenderCallbackStruct{} : pull);
+    }
     case kAudioUnitProperty_InPlaceProcessing: return copyProperty(data, size, UInt32{0});
-    case kAudioUnitProperty_SupportedNumChannels: return copyProperty(data, size, std::array<AUChannelInfo, 2>{{{2, 2}, {2, -4}}});
+    case kAudioUnitProperty_SupportedNumChannels:
+        // The extra pair is available after the host enables the stereo Aux bus.
+        if (unit.host.outputCount == 2) return copyProperty(data, size, std::array<AUChannelInfo, 2>{{{2, 2}, {2, -4}}});
+        return copyProperty(data, size, AUChannelInfo{2, 2});
     case kAudioUnitProperty_Latency: {
         const auto rate = unit.host.output[0].mSampleRate;
         const auto samples = lex480::au_rate::HostSampleRate::latencyAt(rate, lex480::latency(unit.routing.load().mode));
@@ -640,7 +779,8 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         }
 #endif
         if (!unit.hasFader(id)) return kAudioUnitErr_InvalidParameter;
-        const auto word = text.inValue ? parameterWord(unit, id, *text.inValue) : unit.publicWord(id);
+        const auto word = text.inValue ? auParameterWord(unit, unit.machineFor(id), id, *text.inValue)
+                                       : unit.publicWord(id);
         if (word == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
 #ifdef LEX480_FACTORY_REVERBS
         if (id == program) {
@@ -715,6 +855,13 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         unit.host.notify();
         return noErr;
     }
+    if (property == kAudioUnitProperty_BypassEffect) {
+        const bool bypass = *static_cast<const UInt32*>(data) != 0;
+        if (unit.host.bypassed.exchange(bypass, std::memory_order_relaxed) != bypass &&
+            controlScheduler(unit.host.rendering))
+            unit.host.observers.changed(unit.host.owner, kAudioUnitProperty_BypassEffect);
+        return noErr;
+    }
     if (property == lex480::routingProperty) {
         const auto route = *static_cast<const lex480::Routing*>(data);
         if (!route.valid()) return kAudioUnitErr_InvalidPropertyValue;
@@ -757,7 +904,15 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     }
 #endif
     if (property == kAudioUnitProperty_PresentPreset) {
-        const auto* preset = factory::find(static_cast<const AUPreset*>(data)->presetNumber);
+        const auto& requested = *static_cast<const AUPreset*>(data);
+        if (requested.presetNumber < 0) {
+            if (!requested.presetName || CFGetTypeID(requested.presetName) != CFStringGetTypeID())
+                return kAudioUnitErr_InvalidPropertyValue;
+            unit.host.userPreset.set(requested, unit.bank);
+            unit.host.observers.changed(unit.host.owner, kAudioUnitProperty_PresentPreset);
+            return noErr;
+        }
+        const auto* preset = factory::find(requested.presetNumber);
         if (!preset) return kAudioUnitErr_InvalidPropertyValue;
         const auto i = static_cast<unsigned>(preset - factory::presets.data());
         return unit.selectProgram(i, controlScheduler(unit.host.rendering), true, [&unit] { unit.host.notify(); })
@@ -768,6 +923,35 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         AURenderCallbackStruct callback;
         std::memcpy(&callback, data, sizeof(callback));
         unit.host.pull.store(callback, std::memory_order_release);
+        return noErr;
+    }
+    if (property == kAudioUnitProperty_MakeConnection) {
+        const auto& connection = *static_cast<const AudioUnitConnection*>(data);
+        if (connection.destInputNumber != 0) return kAudioUnitErr_InvalidElement;
+        AURenderCallbackStruct pull{};
+        if (connection.sourceAudioUnit) {
+            AudioStreamBasicDescription source{};
+            UInt32 bytes = sizeof(source);
+            const auto result = AudioUnitGetProperty(connection.sourceAudioUnit, kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Output, connection.sourceOutputNumber, &source, &bytes);
+            if (result) return result;
+            if (!validFormat(source)) return kAudioUnitErr_FormatNotSupported;
+            const auto& current = unit.host.input;
+            if (current.mSampleRate != source.mSampleRate || current.mFormatFlags != source.mFormatFlags) {
+#ifdef LEX480_EXTERNAL_ROM
+                if (unit.bank.started()) return kAudioUnitErr_Initialized;
+#else
+                if (unit.boards[0].engine) return kAudioUnitErr_Initialized;
+#endif
+                unit.host.input = source;
+            }
+            unit.host.connection.store(connection, std::memory_order_release);
+            pull = {pullConnectedUnit, &unit.host};
+        }
+        unit.host.pull.store(pull, std::memory_order_release);
+#ifdef LEX480_FACTORY_REVERBS
+        unit.host.observers.changed(unit.host.owner, kAudioUnitProperty_MakeConnection, kAudioUnitScope_Input);
+#endif
         return noErr;
     }
 #ifdef LEX480_EXTERNAL_ROM
@@ -799,7 +983,13 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         UInt32 frames;
         std::memcpy(&frames, data, size);
         if (frames == 0 || frames > maxHostFrames) return kAudioUnitErr_TooManyFramesToProcess;
+#ifdef LEX480_FACTORY_REVERBS
+        const auto changed = unit.host.limit != frames;
+#endif
         unit.host.limit = frames;
+#ifdef LEX480_FACTORY_REVERBS
+        if (changed) unit.host.observers.changed(unit.host.owner, kAudioUnitProperty_MaximumFramesPerSlice);
+#endif
     }
     return noErr;
 }
@@ -820,10 +1010,21 @@ OSStatus getParameter(void* instance, AudioUnitParameterID id, AudioUnitScope sc
     return noErr;
 }
 
+OSStatus schedule(void* instance, const AudioUnitParameterEvent* events, UInt32 count);
+
 OSStatus setParameter(void* instance, AudioUnitParameterID id, AudioUnitScope scope, AudioUnitElement element,
                       AudioUnitParameterValue value, UInt32 offset) {
     auto& unit = *static_cast<Unit*>(instance);
-    if (!global(scope) || element != 0 || offset != 0) return kAudioUnitErr_InvalidParameter;
+    if (!global(scope) || element != 0) return kAudioUnitErr_InvalidParameter;
+    if (offset != 0) {
+        AudioUnitParameterEvent event{};
+        event.scope = scope;
+        event.element = element;
+        event.parameter = id;
+        event.eventType = kParameterEvent_Immediate;
+        event.eventValues.immediate = {offset, value};
+        return schedule(instance, &event, 1);
+    }
 #ifdef LEX480_FACTORY_REVERBS
     if (id == larc::globalMix) {
         const auto percent = larc::wetMixWord(value);
@@ -837,7 +1038,7 @@ OSStatus setParameter(void* instance, AudioUnitParameterID id, AudioUnitScope sc
     const auto machine = unit.machineFor(id, route);
     const auto token = unit.tokenForMachine(machine);
     if (!unit.hasFader(machine, id)) return kAudioUnitErr_InvalidParameter;
-    const auto word = parameterWord(unit, machine, id, value);
+    const auto word = auParameterWord(unit, machine, id, value);
     if (word == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
 #ifdef LEX480_FACTORY_REVERBS
     if (id == program) {
@@ -874,7 +1075,7 @@ OSStatus schedule(void* instance, const AudioUnitParameterEvent* events, UInt32 
         if (!larc::isControl(id)) return kAudioUnitErr_InvalidParameter;
         unsigned machine = unit.machineFor(id, route);
         if (!unit.hasFader(machine, id)) return kAudioUnitErr_InvalidParameter;
-        const auto word = parameterWord(unit, machine, id, event.eventValues.immediate.value);
+        const auto word = auParameterWord(unit, machine, id, event.eventValues.immediate.value);
         if (word == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
 #ifdef LEX480_FACTORY_REVERBS
         if (id == program) machine = unit.programDestination(word, route);
@@ -914,7 +1115,8 @@ bool sameRenderTime(const AudioTimeStamp& a, const AudioTimeStamp& b) noexcept {
 }
 
 OSStatus renderEngineBuses(Unit& unit, lex480::Routing route, const float* left, const float* right,
-                           unsigned stride, unsigned frames, float* main, float* aux, float* dryGain = nullptr) {
+                           unsigned stride, unsigned frames, float* main, float* aux, float* dryGain = nullptr,
+                           [[maybe_unused]] bool bypass = false) {
 #ifdef LEX480_FACTORY_REVERBS
     const bool killDry = unit.dryKilled();
     adoptPrograms(unit);
@@ -925,12 +1127,12 @@ OSStatus renderEngineBuses(Unit& unit, lex480::Routing route, const float* left,
         for (unsigned i = 0; i < frames; ++i) {
             if (dryGain) {
                 aux[2*i] = main[2*i] = aux[2*i+1] = main[2*i+1] = 0.0f;
-                dryGain[2*i] = dryGain[2*i+1] = 1.0f;
+                dryGain[i] = 1.0f;
                 continue;
             }
             auto saved = unit.delayedDry(left[i * stride], right[i * stride], route.mode);
 #ifdef LEX480_FACTORY_REVERBS
-            if (killDry) saved = {};
+            if (killDry && !bypass) saved = {};
 #endif
             aux[2*i] = main[2*i] = saved[0];
             aux[2*i+1] = main[2*i+1] = saved[1];
@@ -946,8 +1148,8 @@ OSStatus renderEngineBuses(Unit& unit, lex480::Routing route, const float* left,
 #ifdef LEX480_FACTORY_REVERBS
     for (unsigned i = 0; i < frames; ++i) {
         const auto result = mixOutput(unit, route, unit.host.outputCount == 2, killDry, i,
-                                      dryGain ? 0.0f : left[i * stride], dryGain ? 0.0f : right[i * stride]);
-        if (dryGain) dryGain[2*i] = dryGain[2*i+1] = 1.0f - unit.outputMix.gain;
+                                      dryGain ? 0.0f : left[i * stride], dryGain ? 0.0f : right[i * stride], bypass);
+        if (dryGain) dryGain[i] = 1.0f - unit.outputMix.gain;
         main[2*i] = result.main[0];
         main[2*i+1] = result.main[1];
         aux[2*i] = result.aux[0];
@@ -957,8 +1159,8 @@ OSStatus renderEngineBuses(Unit& unit, lex480::Routing route, const float* left,
     for (unsigned i = 0; i < 2 * frames; ++i) {
         main[i] = monitorSample(unit.pcmOut[i], unit.pcmAux[i], route, unit.host.outputCount == 2);
         aux[i] = unit.pcmAux[i] / pcmScale;
-        if (dryGain) dryGain[i] = 0.0f;
     }
+    if (dryGain) std::fill_n(dryGain, frames, 0.0f);
 #endif
     return noErr;
 }
@@ -979,13 +1181,19 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
     const auto* right = separate ? static_cast<const float*>(input.buffers[1].mData) : left + 1;
     const unsigned stride = separate ? 1 : 2;
     const auto route = unit.routing.load();
+#ifdef LEX480_FACTORY_REVERBS
+    const bool bypass = unit.host.bypassed.load(std::memory_order_relaxed);
+#else
+    constexpr bool bypass = false;
+#endif
     auto& main = unit.host.renderCache[0];
     auto& aux = unit.host.renderCache[1];
     if (unit.host.input.mSampleRate == sampleRate) {
         for (unsigned offset = 0; offset < frames;) {
             const auto count = std::min(frames - offset, maxFrames);
             if (const auto status = renderEngineBuses(unit, route, left + offset * stride, right + offset * stride,
-                                                     stride, count, main.data() + 2 * offset, aux.data() + 2 * offset))
+                                                     stride, count, main.data() + 2 * offset, aux.data() + 2 * offset,
+                                                     nullptr, bypass))
                 return status;
             offset += count;
         }
@@ -993,6 +1201,7 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
     }
     auto& mainRate = unit.host.mainRate;
     auto& auxRate = unit.host.auxRate;
+    const bool hasAuxBus = unit.host.outputCount == 2;
     const auto engineDelay = lex480::latency(route.mode);
     using lex480::au_rate::StereoInput;
     using lex480::au_rate::StereoOutput;
@@ -1002,7 +1211,7 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
     auto& engineIn = unit.host.bridge[0];
     auto& engineMain = unit.host.bridge[1];
     auto& engineAux = unit.host.bridge[2];
-    auto& engineGain = unit.host.bridge[3];
+    auto& engineGain = unit.host.engineGain;
     auto& hostGain = unit.host.hostGain;
     for (unsigned offset = 0; offset < frames;) {
         const auto count = std::min(frames - offset, mainRate.chunkSize());
@@ -1011,8 +1220,9 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
                                                  engineMain.data(), engineAux.data(), engineGain.data()))
             return status;
         mainRate.convertOutput(asInput(engineMain), asOutput(main), offset, count, engineDelay);
-        auxRate.convertOutput(asInput(engineAux), asOutput(aux), offset, count, engineDelay);
-        unit.host.gainRate.convertOutput(asInput(engineGain), asOutput(hostGain), 0, count, engineDelay);
+        // The bus count is fixed until reinitialization resets the converters.
+        if (hasAuxBus) auxRate.convertOutput(asInput(engineAux), asOutput(aux), offset, count, engineDelay);
+        unit.host.gainRate.convertOutput({engineGain.data()}, {hostGain.data()}, 0, count, engineDelay);
 #ifdef LEX480_FACTORY_REVERBS
         const bool killed = unit.dryKilled();
 #else
@@ -1028,12 +1238,17 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
         // and the envelope of their complementary dry gain.
         const auto hostDelay = mainRate.latency(engineDelay);
         for (unsigned i = 0; i < count; ++i) {
-            auto gain = killed ? 0.0f : empty ? 1.0f : std::clamp(hostGain[2*i], 0.0f, 1.0f);
-            if (gain > 1.0f - 0.000002f) gain = 1.0f;
             const auto dry = mainRate.delayedDry(src[offset+i], hostDelay);
             const auto j = 2 * (offset + i);
+            if (bypass) {
+                main[j] = aux[j] = dry[0];
+                main[j+1] = aux[j+1] = dry[1];
+                continue;
+            }
+            auto gain = killed ? 0.0f : empty ? 1.0f : std::clamp(hostGain[i], 0.0f, 1.0f);
+            if (gain > 1.0f - 0.000002f) gain = 1.0f;
             main[j] += gain * dry[0]; main[j+1] += gain * dry[1];
-            if (unit.host.outputCount == 2 || empty) {
+            if (hasAuxBus) {
                 aux[j] += gain * dry[0]; aux[j+1] += gain * dry[1];
             }
         }
@@ -1042,13 +1257,8 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
     return noErr;
 }
 
-OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp,
-                UInt32 element, UInt32 frames, AudioBufferList* output) {
-    auto& unit = *static_cast<Unit*>(instance);
-#ifdef LEX480_FACTORY_REVERBS
-    RenderScope rendering(unit.host.rendering);
-    if (!rendering.entered) return kAudioUnitErr_CannotDoInCurrentContext;
-#endif
+OSStatus renderOutput(Unit& unit, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp,
+                      UInt32 element, UInt32 frames, AudioBufferList* output) {
 #ifdef LEX480_EXTERNAL_ROM
     if (!unit.bank.started()) return kAudioUnitErr_Uninitialized;
 #else
@@ -1056,7 +1266,6 @@ OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTi
 #endif
     if (element >= unit.host.outputCount) return kAudioUnitErr_InvalidElement;
     if (frames == 0 || frames > unit.host.limit) return kAudioUnitErr_TooManyFramesToProcess;
-    if (!flags || !timestamp || !output) return kAudioUnitErr_NoConnection;
     const auto outputFormat = unit.host.output[element];
     const bool separate = planar(outputFormat);
     if (output->mNumberBuffers != (separate ? 2u : 1u)) return kAudioUnitErr_FormatNotSupported;
@@ -1096,6 +1305,23 @@ OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTi
     return noErr;
 }
 
+OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp,
+                UInt32 element, UInt32 frames, AudioBufferList* output) {
+    if (!flags || !timestamp || !output) return kAudioUnitErr_NoConnection;
+    auto& unit = *static_cast<Unit*>(instance);
+#ifdef LEX480_FACTORY_REVERBS
+    RenderScope rendering(unit.host.rendering);
+    if (!rendering.entered) return kAudioUnitErr_CannotDoInCurrentContext;
+#endif
+    auto& notifications = unit.host.renderNotifications;
+    notifications.call(*flags | kAudioUnitRenderAction_PreRender, timestamp, element, frames, output);
+    const auto status = renderOutput(unit, flags, timestamp, element, frames, output);
+    auto post = *flags | kAudioUnitRenderAction_PostRender;
+    if (status) post |= kAudioUnitRenderAction_PostRenderError;
+    notifications.call(post, timestamp, element, frames, output);
+    return status;
+}
+
 OSStatus reset(void* instance, AudioUnitScope scope, AudioUnitElement element) {
     if (!global(scope) && !bus(scope)) return kAudioUnitErr_InvalidScope;
     auto& unit = *static_cast<Unit*>(instance);
@@ -1107,7 +1333,7 @@ OSStatus reset(void* instance, AudioUnitScope scope, AudioUnitElement element) {
     unit.host.gainRate.reset();
 #ifdef LEX480_FACTORY_REVERBS
     const float initialDry = 1.0f - static_cast<float>(unit.wetMix.load(std::memory_order_relaxed)) / larc::fullWet;
-    unit.host.gainRate.primeOutput({initialDry, initialDry});
+    unit.host.gainRate.primeOutput({initialDry});
 #endif
     return noErr;
 }
@@ -1124,6 +1350,8 @@ AudioComponentMethod lookup(SInt16 selector) {
     case kAudioUnitGetPropertyInfoSelect: return reinterpret_cast<AudioComponentMethod>(propertyInfo);
     case kAudioUnitGetPropertySelect: return reinterpret_cast<AudioComponentMethod>(getProperty);
     case kAudioUnitSetPropertySelect: return reinterpret_cast<AudioComponentMethod>(setProperty);
+    case kAudioUnitAddRenderNotifySelect: return reinterpret_cast<AudioComponentMethod>(addRenderNotify);
+    case kAudioUnitRemoveRenderNotifySelect: return reinterpret_cast<AudioComponentMethod>(removeRenderNotify);
     case kAudioUnitGetParameterSelect: return reinterpret_cast<AudioComponentMethod>(getParameter);
     case kAudioUnitSetParameterSelect: return reinterpret_cast<AudioComponentMethod>(setParameter);
     case kAudioUnitScheduleParametersSelect: return reinterpret_cast<AudioComponentMethod>(schedule);

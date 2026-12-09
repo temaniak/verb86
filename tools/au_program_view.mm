@@ -666,7 +666,7 @@ private:
 };
 
 static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version, bool) {
-    require(version == 0x010e00, "Expected verb86 1.14.0");
+    require(version >= 0x010e00, "Expected verb86 1.14.0 or later");
     require(AudioUnitInitialize(au) == noErr, "Initialize verb86");
     const auto recall = [&](SInt32 number) {
         const AUPreset preset{number, nullptr};
