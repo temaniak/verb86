@@ -2,6 +2,8 @@
 
 verb86 is an audio plug-in that emulates the Lexicon 480L digital effects processor. It runs the original V4.10 firmware and offers factory reverbs, delays, pitch effects and dynamics through a LARC-style editor. Two engines support split and cascade routing.
 
+The prebuilt plug-in is available to download on Discord. [Join the server](https://discord.gg/cf6eEGbwn)
+
 ![verb86 editor showing the Large+Stage reverb](docs/verb86.png)
 
 - **macOS 12+** — Audio Unit (AU) and VST3 on Apple Silicon and Intel.
