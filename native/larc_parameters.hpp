@@ -1,6 +1,9 @@
 #pragma once
 
+#ifndef LEX480_PORTABLE_FACTORY
 #include <AudioToolbox/AudioToolbox.h>
+#endif
+#include "parametric_eq_limits.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,14 +14,20 @@
 
 namespace larc {
 
-constexpr AudioUnitParameterID program = 1, rtMid = 3, spread = 5, dco = 18, master = 44;
+#ifdef LEX480_PORTABLE_FACTORY
+enum class ParameterUnit { Generic, Indexed, Percent, Seconds, SampleFrames, Milliseconds, Ratio };
+#else
+using ParameterUnit = AudioUnitParameterUnit;
+#endif
+
+constexpr std::uint32_t program = 1, rtMid = 3, spread = 5, dco = 18, master = 44;
 constexpr unsigned invalid = UINT32_MAX;
 enum class Scale { Index, Time, FineTime, Delay, RtMid, Feedback, Bass, Master };
 
 struct Control {
     const char* name;
     unsigned board, index, last, factory;
-    AudioUnitParameterUnit unit;
+    ParameterUnit unit;
     Scale scale;
     std::span<const char* const> labels;
     unsigned family = 0;
@@ -26,7 +35,14 @@ struct Control {
     const char* factoryOnlyLabel = nullptr;
 };
 struct MasteringLevel { unsigned family, coarse, fine; };
+struct ParametricEqParameters { unsigned family; std::array<unsigned, 18> ids; };
+#ifdef LEX480_PORTABLE_FACTORY
+#include "firmware-scales.inc"
+constexpr auto milliseconds = ParameterUnit::Milliseconds;
+#else
 #include "larc-scales.inc"
+constexpr auto milliseconds = kAudioUnitParameterUnit_Milliseconds;
+#endif
 
 #ifdef LEX480_MASTERING_LEVELS
 constexpr MasteringLevel masteringLevel(unsigned family) noexcept {
@@ -44,6 +60,39 @@ constexpr unsigned otherMasteringLevel(unsigned id) noexcept {
     return invalid;
 }
 #endif
+
+constexpr bool isControl(unsigned id) noexcept {
+    return id < controls.size() && controls[id].name != nullptr;
+}
+
+#ifdef LEX480_PARAMETRIC_EQ
+inline constexpr unsigned legacyControlCount = eqSpecialBase;
+#else
+inline constexpr unsigned legacyControlCount = controls.size();
+#endif
+inline constexpr unsigned killDryID = legacyControlCount;
+inline constexpr unsigned actionID = killDryID + 1;
+inline constexpr unsigned globalMix = killDryID + 2;
+inline constexpr unsigned fullWet = 100;
+inline constexpr char globalMixName[] = "Global Dry/Wet";
+
+inline unsigned wetMixWord(float percent) noexcept {
+    return percent >= 0.0f && percent <= fullWet ? static_cast<unsigned>(percent + 0.5f) : invalid;
+}
+
+inline unsigned wetMixFromText(std::string_view text) noexcept {
+    while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+    while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+    if (!text.empty() && text.back() == '%') text.remove_suffix(1);
+    while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+    if (text.empty() || text.size() > 3) return invalid;
+    unsigned percent = 0;
+    for (const char digit : text) {
+        if (digit < '0' || digit > '9') return invalid;
+        percent = percent * 10 + static_cast<unsigned>(digit - '0');
+    }
+    return percent <= fullWet ? percent : invalid;
+}
 
 constexpr bool wetDryMix(const Control& control) noexcept {
     if (control.board != 0) return false;
@@ -116,7 +165,67 @@ struct DisplayContext {
 #ifdef LEX480_MASTERING_LEVELS
     unsigned masteringCoarse = 0, masteringFine = 0;
 #endif
+#ifdef LEX480_PARAMETRIC_EQ
+    unsigned eqFamily = 0;
+    std::array<unsigned, 18> eqWords{};
+#endif
 };
+
+#ifdef LEX480_PARAMETRIC_EQ
+constexpr const ParametricEqParameters* parametricEq(unsigned family) noexcept {
+    for (const auto& eq : parametricEqIDs) {
+        if (eq.family == family) return &eq;
+    }
+    return nullptr;
+}
+
+template<typename Word>
+void populateEqContext(DisplayContext& context, unsigned family, Word word) noexcept {
+    const auto* eq = parametricEq(family);
+    if (!eq) return;
+    context.eqFamily = family;
+    for (unsigned i = 0; i < eq->ids.size(); ++i) {
+        const auto id = eq->ids[i];
+        if (id != invalid) context.eqWords[i] = word(id);
+    }
+}
+
+inline const char* eqLabel(unsigned index, unsigned word, DisplayContext context, char (&out)[32]) noexcept {
+    context.eqWords[index] = word;
+    const auto& words = context.eqWords;
+    const bool fineOnly = index >= 15;
+    const auto band = fineOnly ? 2 * (index - 15) : index < 4 ? index : (index - 4) / 2;
+    if (!fineOnly && context.eqFamily == 0x32 && band >= 2 && words[17] != 0) return "USE LEFT";
+
+    const bool highBand = band % 2;
+    const auto frequency = words[band];
+    const auto fine = highBand ? 0u : words[15 + band / 2];
+    const auto quality = words[4 + 2 * band];
+    const auto gain = words[5 + 2 * band];
+    std::array<char, 12> field{};
+    std::copy_n(eqFrequencyFields[frequency] + 4 * fine, 4, field.begin());
+    if (!fineOnly) {
+        std::copy_n(eqQFields[highBand] + 3 * quality, 3, field.begin() + 4);
+        const auto level = std::max(gain, lex480::eqMinimumGain(frequency, quality, highBand));
+        const auto range = quality < 15 ? 0u : quality - 14;
+        std::copy_n(eqGainFields[range] + 5 * level, 5, field.begin() + 7);
+    }
+
+    auto* next = out;
+    bool space = false;
+    for (unsigned i = 0, length = fineOnly ? 4u : field.size(); i < length; ++i) {
+        if (field[i] == ' ') {
+            space = next != out;
+            continue;
+        }
+        if (space) *next++ = ' ';
+        *next++ = field[i];
+        space = false;
+    }
+    *next = '\0';
+    return out;
+}
+#endif
 
 #ifdef LEX480_DOPPLER_FADERS
 constexpr unsigned dopplerTimeTenths(unsigned speed, unsigned time) noexcept {
@@ -156,6 +265,15 @@ constexpr bool sizeControl(unsigned id) noexcept {
 
 inline const char* label(unsigned id, unsigned word, DisplayContext context, char (&buffer)[32]) noexcept {
     if (word == controls[id].factoryOnlyWord) return controls[id].factoryOnlyLabel;
+#ifdef LEX480_PARAMETRIC_EQ
+    const auto& eqControl = controls[id];
+    const auto index = eqControl.index;
+    if ((index < 12 || index == 15 || index == 16) && parametricEq(eqControl.family)) {
+        if (context.eqFamily != eqControl.family)
+            populateEqContext(context, eqControl.family, [](unsigned fader) { return controls[fader].factory; });
+        return eqLabel(index, word, context, buffer);
+    }
+#endif
 #ifdef LEX480_MASTERING_LEVELS
     const auto levels = masteringLevel(controls[id].family);
     if (id == levels.coarse) return masteringLevelCaptions[word + context.masteringFine];

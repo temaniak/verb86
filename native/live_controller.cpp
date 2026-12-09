@@ -1,15 +1,32 @@
 #include "controller_api.hpp"
+#include "ambience_controls.hpp"
+#include "effects_controls.hpp"
 #include "hsp_api.hpp"
+#include "mastering_controls.hpp"
+#include "parametric_eq_controls.hpp"
 #include "pcode_cpu.hpp"
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+#include "parameter_smoothing.hpp"
+#endif
+#include "random_hall_controls.hpp"
 #include "rom_v410.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bitset>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <initializer_list>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #ifdef LEX480_HALL_RESET_PROBE
 #include <fstream>
@@ -24,6 +41,14 @@ constexpr unsigned maxFrames = 512;
 constexpr unsigned maxEdits = 16;
 constexpr unsigned maxEvents = maxFrames * words;
 constexpr unsigned mailbox = 0x1d00;
+constexpr unsigned delay1L = 6;
+constexpr unsigned firstFineDelay = 10;
+constexpr unsigned firstDelayFeedback = 12;
+constexpr unsigned firstDelayPan = 16;
+constexpr unsigned firstDelayRolloff = 18;
+constexpr unsigned delayMaster = 20;
+constexpr unsigned delayWords = delayMaster + 1;
+constexpr unsigned maxDelayWord = 16363;
 constexpr unsigned sentinel = 0xdead0;
 constexpr std::array<unsigned, 6> wcsLanes{0x4300, 0x6300, 0x4280, 0x6280, 0x4180, 0x6180};
 constexpr std::array<unsigned, 2> slaveBus{0x48000, 0x4c000};
@@ -35,19 +60,61 @@ enum Event : unsigned {
     ProbePctl, ProbeBlock, ProbeAs, ProbeBusack, ProbeDma, ProbeBusRelease, ProbeIoen,
     ProbeWait, ProbePcclr, ProbeStart, ProbeIrqPending, ProbeIrqService, ProbePeakExit, ProbeFetch,
 #endif
+    InputPeak = 28,
 };
+
+std::uint32_t readRomBigEndian(std::span<const std::uint8_t> image, unsigned address, unsigned size) {
+    if (address < rom::base || size > image.size() || address - rom::base > image.size() - size)
+        throw std::runtime_error("Controller data exceeds the V4.10 ROM");
+    std::uint32_t value = 0;
+    for (auto byte : image.subspan(address - rom::base, size)) value = (value << 8) | byte;
+    return value;
+}
 
 using Clock = std::chrono::steady_clock;
 using Pages = std::array<std::array<std::uint8_t, pageBytes>, 2>;
+
+enum class ControlFamily : std::uint8_t {
+    Prepared, LargeHall = 2, TwinDelays = 3, InOut = 4, Effects = 5, RoomPlate = 6, Doppler = 0x0b,
+    Pitch = 0x12, Panorama = 0x13, PrimeTime = 0x25, StereoParametricEq = 0x32, RandomHall = 0x67, Ambience = 0x68,
+    Compressor = 0x69, FrequencyDistression = 0x6a, FrequencyDynamics = 0x6b, MonoParametricEq = 0x70, PinkNoise = 0x78, Binaural = 0x89
+};
+
+std::span<const std::uint8_t> factoryRecord(const rom::Images& images, unsigned program) {
+    constexpr unsigned headerSize = 16;
+    constexpr unsigned firstBankSlot = 0x2101e;
+    if (program < 1 || program > 210) throw std::runtime_error("Invalid V4.10 factory program number");
+    const auto hostRom = std::span(images.host);
+    const auto slot = program - 1;
+    const auto pointer = readRomBigEndian(hostRom, firstBankSlot + 0x18 * (slot / 10) + 2 * (slot % 10), 2);
+    if (pointer == 0xffff) throw std::runtime_error("Empty V4.10 factory slot");
+    const auto address = readRomBigEndian(hostRom, rom::base + 4 * pointer, 4);
+    if (address < rom::base || address - rom::base > hostRom.size() - headerSize)
+        throw std::runtime_error("Factory preset exceeds the V4.10 ROM");
+    const auto words = readRomBigEndian(hostRom, address + 14, 2);
+    const auto size = headerSize + 2 * words;
+    if (words > 64 || size > hostRom.size() - (address - rom::base))
+        throw std::runtime_error("Invalid V4.10 factory preset size");
+    return hostRom.subspan(address - rom::base, size);
+}
 
 std::uint64_t nanosSince(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
 }
 
 std::uint64_t threadNanos() {
+#ifdef _WIN32
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) return 0;
+    const auto ticks = [](FILETIME t) {
+        return (std::uint64_t{t.dwHighDateTime} << 32) | t.dwLowDateTime;
+    };
+    return (ticks(kernel) + ticks(user)) * 100;
+#else
     timespec stamp{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &stamp);
     return std::uint64_t{1000000000} * stamp.tv_sec + stamp.tv_nsec;
+#endif
 }
 
 int wcsIndex(unsigned address) {
@@ -126,9 +193,7 @@ unsigned z80Ticks(const PcodeCpu& cpu, unsigned pc, unsigned op, unsigned next) 
         if ((second & 0xc7) == 0x43) return 20;
         if ((second & 0xc7) == 0x42) return 15;
         if (second == 0x44) return 8;
-#ifdef LEX480_HALL_RESET_PROBE
-        if (second == 0x56) return 8; // IM 1 in the actual reset prologue
-#endif
+        if (second == 0x56) return 8; // IM 1 in the Z80 reset prologue.
         if (second == 0x45 || second == 0x4d) return 14;
         if (second == 0xa0 || second == 0xa8) return 16;
         if (second == 0xb0 || second == 0xb8) return next == pc ? 21 : 16;
@@ -257,7 +322,8 @@ int adcChannel(std::uint64_t word) {
 
 class Controller {
 public:
-    Controller(const std::filesystem::path&, const std::uint16_t*, const std::uint16_t*, const rom::Images*);
+    Controller(const std::filesystem::path&, const std::uint16_t*, const std::uint16_t*, const rom::Images*,
+               unsigned program = 0, Lex480FactoryControlMode mode = Lex480FactoryControlMode::RomLarc);
     // Decode the initial board plan without consuming input or advancing either CPU.
     bool prepareAudio() { return !fault && (dabFeedback || prepareHsp(0)); }
     void setEventTrace(bool enabled) noexcept {
@@ -268,7 +334,10 @@ public:
     }
     unsigned editSpace() const noexcept { return maxEdits - queuedEdits; }
     std::uint32_t pitchReadout() const noexcept {
-        const auto step = [this](unsigned channel) {
+        if (nativeFamily == ControlFamily::Pitch) return pitchDisplay[0] | (std::uint32_t{pitchDisplay[1]} << 9);
+        if (!legacyHost) return 0;
+        const auto& host = *legacyHost;
+        const auto step = [&host](unsigned channel) {
             return (host.value(0xbae0 + 2 * channel, 1) << 8) | host.value(0xbae4 + 2 * channel, 1);
         };
         return step(0) | (step(1) << 9);
@@ -276,6 +345,12 @@ public:
     void clearAudio() noexcept {
         lastInput.fill(0);
         peak.fill(0);
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+        delayAddressWrites = {};
+#endif
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+        parameterSmoothing = {};
+#endif
         lex480_hsp_clear_audio(hsp.get());
     }
     int render(const std::uint32_t*, std::int32_t*, unsigned, const Lex480Edit*, unsigned, Lex480Metrics*) noexcept;
@@ -283,7 +358,9 @@ public:
     void promUsage(std::uint16_t* rows, std::uint8_t* used) const {
         lex480_hsp_prom_usage(hsp.get(), rows, used);
     }
-    void countHost(std::span<std::uint32_t> counts) { host.countInstructions(counts); }
+    void countHost(std::span<std::uint32_t> counts) {
+        if (legacyHost) legacyHost->countInstructions(counts);
+    }
     void countSlave(unsigned id, std::span<std::uint32_t> counts) {
         if (id < slaves.size()) slaves[id].cpu.countInstructions(counts);
     }
@@ -302,13 +379,127 @@ private:
     }
     void emit(std::uint64_t, int, Event, unsigned, unsigned, unsigned, unsigned = 1);
     void advanceWcs(unsigned id, std::uint64_t stop);
-    void advanceSlave(unsigned, std::uint64_t stop);
+    template<bool Startup = false> void advanceSlave(unsigned, std::uint64_t stop);
     void advanceSlaves(std::uint64_t stop);
     void advance(std::uint64_t fence);
     unsigned timer(std::uint64_t deadline, const std::uint32_t* input);
+    bool serviceRomPeak(std::uint64_t irq);
     std::uint64_t nextTimerTick() const noexcept { return 7665 + (191616 * irqNumber + 24) / 25; }
     void capturePeaks(const std::uint32_t* input, unsigned boundary, bool before);
+    void loadPreparedHost(const std::filesystem::path&, const rom::Images*);
+    void loadTwinDelays(const rom::Images&);
+    unsigned delayLevel(unsigned position) const noexcept;
+    unsigned delayPan(unsigned processor, unsigned position) const noexcept;
+    void sendZ80(unsigned processor, std::uint8_t command, std::span<const std::uint8_t> data,
+                 unsigned firstByte = 1);
+    void setupZ80(unsigned processor, std::uint8_t command, std::initializer_list<std::uint8_t> data = {});
+    void settleZ80(unsigned processor);
+    bool editTwinDelays();
+    void advanceNativeEdit();
+    bool usesHallControl() const noexcept {
+        return nativeFamily == ControlFamily::LargeHall || nativeFamily == ControlFamily::RoomPlate;
+    }
+    void loadHallControls(const rom::Images&, unsigned offset);
+    void loadLargeHall(const rom::Images&);
+    void loadHallFirmware(const rom::Images&);
+    void loadRandomHall(const rom::Images&);
+    RandomHallControls::Words randomHallWords() const noexcept;
+    unsigned randomHallSize() const noexcept;
+    void appendRandomHallSetup();
+    void appendRandomHallRouting();
+    bool editRandomHall();
+    bool editLargeHall();
+    bool usesSpatialControl() const noexcept {
+        return nativeFamily == ControlFamily::InOut || nativeFamily == ControlFamily::Panorama ||
+            nativeFamily == ControlFamily::PinkNoise || nativeFamily == ControlFamily::Binaural;
+    }
+    void loadSpatialControl(const rom::Images&);
+    void runSpatialCommands(bool idlePass);
+    void appendSpatialControl(unsigned parameter, bool startup);
+    bool editSpatialControl();
+    void loadZ80Program(const rom::Images&, std::array<std::pair<unsigned, unsigned>, 2> overlays,
+                                std::array<unsigned, 2> programs);
+    void loadDoppler(const rom::Images&);
+    bool editDoppler();
+    unsigned dopplerPosition(unsigned parameter) const noexcept;
+    void appendDopplerPlay();
+    void loadPitch(const rom::Images&);
+    bool editPitch();
+    unsigned pitchPosition(unsigned parameter) const noexcept;
+    void appendPitchControl(unsigned parameter, bool startup);
+    void appendPitchShift(unsigned channel, bool glide);
+    void appendPitchSync(unsigned splice);
+    void startNativePitchSync(std::uint8_t splice);
+    void clockNativePitchSync();
+    void appendSlaveRam(unsigned processor, std::uint16_t address, std::initializer_list<std::uint8_t> data);
+    bool usesFrequencyDynamicsControl() const noexcept {
+        return nativeFamily == ControlFamily::FrequencyDistression || nativeFamily == ControlFamily::FrequencyDynamics;
+    }
+    void loadFrequencyDynamics(const rom::Images&);
+    void appendFrequencyDynamics(unsigned parameter, bool startup);
+    bool editFrequencyDynamics();
+    void loadCompressor(const rom::Images&);
+    void appendCompressor(unsigned parameter, bool startup);
+    bool editCompressor();
+    void loadMastering(const rom::Images&, unsigned program);
+    MasteringControls::Words masteringWords() const noexcept;
+    bool editMastering();
+    void loadParametricEq(const rom::Images&);
+    void runEqStartupCommands();
+    bool editParametricEq();
+    bool applyEqCommands();
+    void appendEqGain(unsigned processor, std::uint8_t opcode, std::uint8_t address,
+                      std::uint8_t format, unsigned value);
+    void appendEqWait(unsigned processor);
+    void appendEqBand(unsigned band, bool startup);
+    void appendEqLevel(bool startup);
+    void appendEqBalance(bool startup);
+    unsigned eqWord(unsigned index, unsigned limit) const noexcept;
+    bool eqLinked() const noexcept { return masteringFamily == 0x32 && eqWord(17, 1) != 0; }
+    void loadEffects(const rom::Images&);
+    void appendEffects(unsigned parameter, bool startup);
+    bool editEffects();
+    void loadPrimeTime(const rom::Images&);
+    bool editPrimeTime();
+    void applyPrimeModulation(unsigned processor, bool startup);
+    void appendPrimeControl(unsigned parameter, bool startup);
+    unsigned primePosition(unsigned parameter) const noexcept;
+    void supplyPrimeSlaveRead();
+    unsigned hallPosition(unsigned parameter) const noexcept;
+    void appendHallTapAddresses(bool startup);
+    void appendHallMix(bool startup);
+    void appendHallShape(bool startup);
+    void appendHallEcho(unsigned parameter, bool startup);
+    void appendHallFilter(unsigned parameter, bool startup);
+    void appendHallDiffusion(bool startup);
+    void appendHallMid(bool startup);
+    void appendHallBass(bool startup);
+    void appendHallDecay(bool startup, bool configureTaps);
+    unsigned hallSizeScale() const noexcept;
+    unsigned hallFeedbackTime() const noexcept;
+    double hallMidCoefficient() const noexcept;
+    void appendHallSetup();
+    void appendStandby(unsigned firstProcessor);
+    void appendHallRestart();
+    void appendHallReset();
+    void loadAmbience(const rom::Images&);
+    bool editAmbience();
+    AmbienceControls::Words ambienceWords() const noexcept;
+    void appendAmbienceSetup(const AmbienceControls::Words&);
+    void loadHallCommandData(unsigned processor, std::uint8_t opcode);
+    void serviceSlavePeaks();
+    void appendZ80(unsigned processor, std::uint8_t command, std::span<const std::uint8_t> data,
+                   std::uint8_t firstByte = 1);
+    void appendZ80(unsigned processor, std::uint8_t command, std::initializer_list<std::uint8_t> data,
+                   std::uint8_t firstByte = 1) {
+        appendZ80(processor, command, std::span(data.begin(), data.size()), firstByte);
+    }
+    void appendHallGain(unsigned processor, std::uint8_t opcode, std::uint8_t slot, std::uint8_t format,
+                        unsigned value);
     void queueEdit(const Lex480Edit&);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    bool smoothCoefficients(unsigned parameter) const noexcept;
+#endif
     void pumpHost();
     void publishHostBus();
     bool pitchHostWait();
@@ -338,20 +529,132 @@ private:
 
     RuntimeFault fault;
     mutable std::array<char, 256> error{};
-    PcodeCpu host;
+    std::optional<PcodeCpu> legacyHost;
     std::array<Slave, 2> slaves;
     std::unique_ptr<Lex480Hsp, decltype(&lex480_hsp_destroy)> hsp;
     std::uint64_t cursor = 0, frames = 0, blockStart = 0, irqNumber = 0;
     std::uint32_t ticks = 0;
-    unsigned hostSp, hostD0, hostA0, hostA2, hostD1, hostD2, hostD3;
+    unsigned hostSp{}, hostD0{}, hostA0{}, hostA2{}, hostD1{}, hostD2{}, hostD3{};
     struct FreezeTask {
         HostContext context;
         std::uint64_t wake = 0;
+        std::uint64_t foregroundWake = 0;
         int slave = -1;
         bool live = false;
     } freeze;
     bool inFreeze = false;
     bool markSingleEdit = false;
+    ControlFamily nativeFamily = ControlFamily::Prepared;
+    std::optional<EffectsControls> effectsControls;
+    std::optional<AmbienceControls> ambienceControls;
+    std::optional<RandomHallControls> randomHall;
+    unsigned activeAmbienceSize = 0;
+    bool useRomFader = false;
+    std::array<std::uint8_t, 81> delayLevelCurve{};
+    std::array<std::array<std::uint16_t, 9>, 2> delayPanCurves{};
+    struct HallTap {
+        std::uint8_t processor, slot;
+        std::uint16_t base, spread;
+    };
+    std::array<HallTap, 10> hallTaps{};
+    unsigned hallSpreadBias = 0;
+    struct HallGainRoute {
+        std::uint8_t processor, slot, format, curve;
+    };
+    std::array<HallGainRoute, 4> hallMixRoutes{};
+    std::array<HallGainRoute, 6> hallMidRoutes{};
+    std::array<HallGainRoute, 2> hallBassRoutes{};
+    std::array<HallGainRoute, 10> hallShapeRoutes{};
+    using HallCurve = std::array<std::uint16_t, 9>;
+    std::array<HallCurve, 2> hallMixCurves{};
+    std::array<HallCurve, 5> hallShapeCurves{};
+    struct HallEcho {
+        std::uint8_t processor, slot, format, fade;
+        std::uint16_t base;
+    };
+    std::array<HallEcho, 6> hallEchoes{};
+    std::array<std::uint8_t, 27> hallEchoLevels{};
+    struct HallFilter {
+        std::uint8_t processor, slot, format, pair, fade;
+    };
+    std::array<HallFilter, 6> hallFilters{};
+    struct HallDiffusionRoute {
+        HallFilter filter;
+        std::uint8_t scale, limit;
+    };
+    std::array<HallDiffusionRoute, 6> hallDiffusionRoutes{};
+    unsigned hallDiffusionCount = 0;
+    std::array<std::uint16_t, 64> hallReverbTimes{};
+    std::array<std::uint8_t, 10> hallBassFactors{};
+    struct HallDecayTap {
+        std::uint8_t processor;
+        std::array<std::uint8_t, 9> data;
+    };
+    std::array<HallDecayTap, 6> hallDecayTaps{};
+    std::array<std::array<std::uint8_t, 8>, 2> hallSizeRoutes{};
+    std::array<std::array<std::uint8_t, pageBytes>, 2> hallPrograms{};
+    std::array<std::uint8_t, 256> hallStandby{};
+    unsigned activeHallSize = 0;
+    unsigned peakSubscribers = 0;
+    struct Z80Command {
+        enum class Action : std::uint8_t {
+            Mailbox, ResetHall, StartFreeze, WaitForFreezeFilter, FreezeGate, SlaveRam, PitchSync, PitchReadout, WaitForEqFade
+        };
+        unsigned processor;
+        std::uint8_t opcode, firstByte, size;
+        std::array<std::uint8_t, 12> data;
+        Action action = Action::Mailbox;
+        std::uint16_t address = 0;
+    };
+    void writeSlaveRam(const Z80Command&, bool startup);
+    void commitPitchReadout(const Z80Command&);
+    bool applyPitchCommands();
+    std::array<std::uint8_t, 24> pitchIntervals{};
+    std::array<std::uint8_t, 16> pitchPositiveSplices{};
+    std::array<std::uint8_t, 17> pitchNegativeSplices{};
+    std::array<std::array<std::uint16_t, 9>, 2> pitchMix{};
+    std::array<std::uint16_t, 2> pitchDisplay{}, pitchQueuedDisplay{};
+    unsigned pitchSplice = 0;
+    std::uint64_t pitchSyncEdge = 0;
+    bool dopplerNeedsSetup = true;
+    std::array<std::uint8_t, 15> dopplerTriggers{};
+    struct NativeFreeze {
+        enum class Phase { Finite, Entering, EnteringOneRampComplete, Complete, LeavingOneRampComplete };
+        Phase phase = Phase::Finite;
+        std::array<HallFilter, 4> filters{};
+        std::array<HallGainRoute, 8> input{};
+        std::array<HallGainRoute, 2> output{};
+        std::array<Z80Command, 16> commands{};
+        unsigned next = 0, count = 0;
+        unsigned inputLevel = 0, inputTarget = 0, filterLevel = 0;
+        std::uint64_t wake = 0, editWake = 0;
+        int slave = -1;
+        bool alive = false, finishAfterCommands = false, resumeThawInput = false;
+    } nativeFreeze;
+    void loadFreezeRoutes(const rom::Images&);
+    unsigned freezeWord(unsigned index, unsigned limit) const noexcept;
+    void appendFreezeOutput(unsigned gain);
+    void appendFreezeCommand(unsigned processor, std::uint8_t opcode, std::initializer_list<std::uint8_t>,
+                             std::uint8_t first, Z80Command::Action = Z80Command::Action::Mailbox);
+    void setFreezeGate(unsigned processor, std::uint8_t value);
+    void armFreezeTask();
+    void enterNativeFreeze();
+    void leaveNativeFreeze();
+    bool nativeFreezeRunnable() const;
+    void makeFreezeStep();
+    void runNativeFreeze();
+    std::array<Z80Command, 128> nativeCommands{};
+    unsigned nextNativeCommand = 0, nativeCommandCount = 0;
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    struct DelayAddressWrite {
+        unsigned offsetWord = words;
+        std::array<std::uint8_t, 2> lanes{};
+    };
+    std::array<DelayAddressWrite, 2> delayAddressWrites{};
+#endif
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    ParameterEdits<maxFrames + 4> parameterSmoothing;
+#endif
     std::vector<std::uint8_t> record;
     std::array<AdcGates, maxFrames + 4> adcGates{};
     std::array<unsigned, 2> peak{};
@@ -366,6 +669,12 @@ private:
     bool dopplerBoard = false;
     PcodeCpu::Watch hostBusWatch = PcodeCpu::Watch::Off;
     unsigned masteringFamily = 0;
+    std::optional<MasteringControls> masteringControls;
+    std::optional<ParametricEqCurves> parametricEqCurves;
+    std::optional<MasteringCurves> eqLevelCurves;
+    std::array<EqSettings, 4> eqSettings{};
+    std::array<unsigned, 3> eqLevelGains{};
+    std::uint32_t nativeXreg = 0;
     unsigned faderWords = 0;
     unsigned pitchPctl = 0;
     std::array<bool, 2> pitchSync{};
@@ -377,16 +686,92 @@ private:
 };
 
 Controller::Controller(const std::filesystem::path& prepared, const std::uint16_t* rows,
-                       const std::uint16_t* candidates, const rom::Images* imported)
-    : host(prepared, "host", false, fault),
-      slaves{Slave(prepared, "z80-0", fault), Slave(prepared, "z80-1", fault)},
-      hsp(lex480_hsp_create(), lex480_hsp_destroy), hostSp(host.registerIndex("SP")),
-      hostD0(host.registerIndex("D0")), hostA0(host.registerIndex("A0")),
-      hostA2(host.registerIndex("A2")),
-      hostD1(host.registerIndex("D1")), hostD2(host.registerIndex("D2")), hostD3(host.registerIndex("D3")) {
+                       const std::uint16_t* candidates, const rom::Images* imported,
+                       unsigned program, Lex480FactoryControlMode mode)
+    : slaves{Slave(prepared, "z80-0", fault), Slave(prepared, "z80-1", fault)},
+      hsp(lex480_hsp_create(), lex480_hsp_destroy) {
+    if (!hsp) throw std::bad_alloc();
+    if (program && !imported) throw std::runtime_error("Factory controller requires the V4.10 ROM");
+    const auto stock = program ? factoryRecord(*imported, program) : std::span<const std::uint8_t>{};
+    if (program && mode == Lex480FactoryControlMode::Native) {
+        if (stock[0] != 0) throw std::runtime_error("Unsupported native V4.10 algorithm");
+        nativeFamily = static_cast<ControlFamily>(stock[1]);
+        record.assign(stock.begin(), stock.end());
+        faderWords = (record.size() - 16) / 2;
+        if (nativeFamily == ControlFamily::TwinDelays && rom::isTwinDelaysProgram(program) && faderWords == delayWords)
+            loadTwinDelays(*imported);
+        else if (usesHallControl())
+            loadLargeHall(*imported);
+        else if (nativeFamily == ControlFamily::Effects)
+            loadEffects(*imported);
+        else if (nativeFamily == ControlFamily::Pitch)
+            loadPitch(*imported);
+        else if (nativeFamily == ControlFamily::Doppler)
+            loadDoppler(*imported);
+        else if (nativeFamily == ControlFamily::PrimeTime)
+            loadPrimeTime(*imported);
+        else if (nativeFamily == ControlFamily::Ambience)
+            loadAmbience(*imported);
+        else if (nativeFamily == ControlFamily::RandomHall)
+            loadRandomHall(*imported);
+        else if (usesSpatialControl())
+            loadSpatialControl(*imported);
+        else if (nativeFamily == ControlFamily::Compressor)
+            loadCompressor(*imported);
+        else if (usesFrequencyDynamicsControl())
+            loadFrequencyDynamics(*imported);
+        else if ((program == 87 && nativeFamily == ControlFamily::StereoParametricEq) ||
+                 (program == 89 && nativeFamily == ControlFamily::MonoParametricEq))
+            loadParametricEq(*imported);
+        else if ((program == 83 && stock[1] == 0x82) ||
+                 ((program == 82 || (program >= 84 && program <= 86)) && stock[1] == 0x0f))
+            loadMastering(*imported, program);
+        else
+            throw std::runtime_error("Unsupported native V4.10 algorithm");
+        if (fault) throw std::runtime_error(errorText());
+    } else {
+        useRomFader = program != 0;
+        loadPreparedHost(prepared, imported);
+        if (useRomFader && !std::equal(stock.begin(), stock.end(), record.begin(), record.end()))
+            throw std::runtime_error("Prepared factory program differs from the V4.10 ROM");
+    }
+    if (masteringFamily)
+        lex480_hsp_hold_wide_operand(hsp.get());
+    for (unsigned id = 0; id < slaves.size(); ++id) {
+        auto& slave = slaves[id];
+        auto page = initial[id].begin();
+        for (unsigned lane = 0; lane < wcsLanes.size(); ++lane) {
+            for (unsigned selected = 0; selected < 2; ++selected) {
+                for (unsigned slot = 0; slot < words; ++slot) {
+                    const auto byte = slave.cpu.value(wcsLanes[lane] + selected * 0x400 + slot, 1);
+                    slave.wcs[selected][slot] |= std::uint64_t{byte} << (8 * lane);
+                    if (selected == slave.active) page[slot] = static_cast<std::uint8_t>(byte);
+                }
+            }
+            page += words;
+        }
+        slave.fetched = slave.wcs[slave.active];
+        slave.opHigh = (slave.fetched.back() & (std::uint64_t{0x20} << 40)) != 0;
+    }
+    raw = previous = last = initial;
+    lex480_hsp_set_proms(hsp.get(), raw[0].data(), raw[1].data(), rows, candidates, true);
+    lex480_hsp_carry_prom_state(hsp.get());
+    HspDecodeError detail;
+    if (dabFeedback && !lex480_hsp_begin_feedback(hsp.get(), raw[0].data(), raw[1].data(), &detail))
+        hspDecodeFault(0, detail);
+}
+
+void Controller::loadPreparedHost(const std::filesystem::path& prepared, const rom::Images* imported) {
+    auto& host = legacyHost.emplace(prepared, "host", false, fault);
     if (host.registerNames().size() > HostContext{}.registers.size())
         throw std::runtime_error("Too many Random Hall host registers");
-    if (!hsp) throw std::bad_alloc();
+    hostSp = host.registerIndex("SP");
+    hostD0 = host.registerIndex("D0");
+    hostA0 = host.registerIndex("A0");
+    hostA2 = host.registerIndex("A2");
+    hostD1 = host.registerIndex("D1");
+    hostD2 = host.registerIndex("D2");
+    hostD3 = host.registerIndex("D3");
     PreparedFile state(prepared / "board.state", 0x4c344231);
     ticks = state.u32();
     record = state.bytes(state.u32());
@@ -407,7 +792,9 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
         hostBusWatch = PcodeCpu::Watch::PitchAperture;
     }
     const bool parametricEq = masteringFamily == 0x32 || masteringFamily == 0x70;
-    if (parametricEq) hostBusWatch = PcodeCpu::Watch::EqAperture;
+    const bool frequencyDynamics = useRomFader && record[0] == 0 && (record[1] == 0x6a || record[1] == 0x6b);
+    if (parametricEq || frequencyDynamics) hostBusWatch = PcodeCpu::Watch::SlaveAperture;
+    if (useRomFader && record[0] == 0 && record[1] == 0x25) hostBusWatch = PcodeCpu::Watch::PrimeAperture;
     host.setWatch(hostBusWatch);
     if (imported) {
         for (const auto& chip : rom::chips)
@@ -437,34 +824,10 @@ Controller::Controller(const std::filesystem::path& prepared, const std::uint16_
         for (auto address : {0x100cu, 0x1031u, 0x10ceu, 0x10f2u, 0x1103u})
             slaves[0].cpu.bindZ80ImmediateWord(address);
     }
-    if (masteringFamily)
-        lex480_hsp_hold_wide_operand(hsp.get());
-    for (unsigned id = 0; id < slaves.size(); ++id) {
-        auto& slave = slaves[id];
-        auto page = initial[id].begin();
-        for (unsigned lane = 0; lane < wcsLanes.size(); ++lane) {
-            for (unsigned selected = 0; selected < 2; ++selected) {
-                for (unsigned slot = 0; slot < words; ++slot) {
-                    const auto byte = slave.cpu.value(wcsLanes[lane] + selected * 0x400 + slot, 1);
-                    slave.wcs[selected][slot] |= std::uint64_t{byte} << (8 * lane);
-                    if (selected == slave.active) page[slot] = static_cast<std::uint8_t>(byte);
-                }
-            }
-            page += words;
-        }
-        slave.fetched = slave.wcs[slave.active];
-        slave.opHigh = (slave.fetched.back() & (std::uint64_t{0x20} << 40)) != 0;
-    }
-    raw = previous = last = initial;
-    lex480_hsp_set_proms(hsp.get(), raw[0].data(), raw[1].data(), rows, candidates, true);
-    lex480_hsp_carry_prom_state(hsp.get());
     dabFeedback = std::filesystem::exists(prepared / "dab-feedback");
 #ifdef LEX480_HALL_RESET_PROBE
     loadResetProbe(prepared);
 #endif
-    HspDecodeError detail;
-    if (dabFeedback && !lex480_hsp_begin_feedback(hsp.get(), raw[0].data(), raw[1].data(), &detail))
-        hspDecodeFault(0, detail);
 }
 
 void Controller::emit(std::uint64_t tick, int id, Event kind, unsigned pc, unsigned address,
@@ -493,6 +856,9 @@ void Controller::emit(std::uint64_t tick, int id, Event kind, unsigned pc, unsig
     if (kind == Strobe && !pageRequest && address != 0x4002 && address != 0x4003)
         fail("Live board strobe requires phase support", address);
     if (pageRequest) slaves[id].requestedPage = value & 1;
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    if (kind == ParameterDone) parameterSmoothing.finish(tick / words);
+#endif
     if (kind != Wcs) return;
     auto& slave = slaves[id];
     const auto index = static_cast<unsigned>(wcsIndex(address));
@@ -500,6 +866,19 @@ void Controller::emit(std::uint64_t tick, int id, Event kind, unsigned pc, unsig
     const auto shift = 8 * (index / words);
     auto& word = slave.wcs[selected][index % words];
     word = (word & ~(std::uint64_t{255} << shift)) | (std::uint64_t{value} << shift);
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    auto& write = delayAddressWrites[id];
+    if (write.offsetWord == index % words && shift < 16 && slave.irqReturn >= 0) {
+        auto& lanes = write.lanes[selected];
+        lanes |= static_cast<std::uint8_t>(1u << (shift / 8));
+        if (lanes == 3) {
+            // The firmware offsets some Random Hall taps by a sample. Use
+            // the two SRAM writes, which will become visible at the WCS fetch.
+            lex480_hsp_expect_delay_address(hsp.get(), id, write.offsetWord, static_cast<std::uint16_t>(word), true);
+            write = {};
+        }
+    }
+#endif
     if (selected == slave.active) ++wcsWrites[id];
 }
 
@@ -547,6 +926,7 @@ void Controller::advanceWcs(unsigned id, std::uint64_t stop) {
     }
 }
 
+template<bool Startup>
 void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
     auto& slave = slaves[id];
     auto& cpu = slave.cpu;
@@ -558,7 +938,7 @@ void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
         if (!slave.waitingDab && slave.irqPending && cpu.instructions >= cpu.interruptibleAt) {
             const auto command = cpu.value(mailbox, 1);
             slave.irqReturn = static_cast<int>(cpu.pc());
-            emit(slave.tick, id, Im1, cpu.pc(), mailbox, command);
+            if constexpr (!Startup) emit(slave.tick, id, Im1, cpu.pc(), mailbox, command);
             cpu.im1();
             slave.irqPending = false;
             slave.tick += 13;
@@ -611,9 +991,14 @@ void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
             for (unsigned i = 0; i < write.size; ++i) {
                 const auto address = write.address + i;
                 const auto kind = wcsIndex(address) >= 0 ? Wcs : strobe(address) ? Strobe : Unused;
-                emit(slave.tick - 3 * (write.size - i - 1), id, kind, pc, address, (write.value >> (8 * i)) & 255);
-                if (fault) return;
+                // Startup takes place with audio stopped. The memory writes have
+                // already reached SRAM and WCS. Fetch begins on the final page.
+                if constexpr (!Startup) {
+                    emit(slave.tick - 3 * (write.size - i - 1), id, kind, pc, address, (write.value >> (8 * i)) & 255);
+                    if (fault) return;
+                }
                 if (pitchBoard && pitchSync[id] && address == 0x4002) {
+                    auto& host = *legacyHost;
                     const unsigned event = 0xe454u + 4u * id;
                     if (!host.value(event, 4)) host.put(event, 1, 4);
                 }
@@ -637,9 +1022,12 @@ void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
                 fail("Z80 RETI did not pop the return address with the mailbox cleared", cpu.pc());
                 return;
             }
-            emit(slave.tick, id, Reti, pc, mailbox, 0);
+            if constexpr (!Startup) emit(slave.tick, id, Reti, pc, mailbox, 0);
             slave.irqReturn = -1;
             slave.irqComplete = slave.tick;
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+            delayAddressWrites[id] = {};
+#endif
         }
     }
 }
@@ -685,19 +1073,24 @@ void Controller::advance(std::uint64_t fence) {
 }
 
 void Controller::beginHost(std::uint32_t pc, std::uint32_t stack) {
+    auto& host = *legacyHost;
     host.setReg(hostSp, stack);
     host.put(stack, sentinel, 4);
     host.jump(pc);
 }
 
 void Controller::returnHost(std::uint32_t value) {
+    auto& host = *legacyHost;
     const auto stack = host.reg(hostSp);
     host.setReg(hostD0, value);
     host.jump(host.value(stack, 4));
     host.setReg(hostSp, stack + 4);
 }
 
-std::uint32_t Controller::argument(unsigned index) const { return host.value(host.reg(hostSp) + 4 * (index + 1), 4); }
+std::uint32_t Controller::argument(unsigned index) const {
+    const auto& host = *legacyHost;
+    return host.value(host.reg(hostSp) + 4 * (index + 1), 4);
+}
 
 unsigned Controller::slaveArgument() {
     const auto index = argument(0);
@@ -706,6 +1099,7 @@ unsigned Controller::slaveArgument() {
 }
 
 bool Controller::checkHostPc() {
+    const auto& host = *legacyHost;
     if (host.pc() < 0x60000 || host.pc() >= 0xc0000 || host.pc() == 0x9837a) {
         fault.set("68008 PC", "Left the modeled live driver", host.pc());
         return false;
@@ -716,6 +1110,7 @@ bool Controller::checkHostPc() {
 #include "random_hall_task.inc"
 
 bool Controller::hostBoundary() {
+    auto& host = *legacyHost;
     if (freezeServices()) return true;
     switch (host.pc()) {
     case 0x98608:
@@ -792,6 +1187,95 @@ bool Controller::hostBoundary() {
     return true;
 }
 
+#include "twin_delays_control.inc"
+#include "large_hall_control.inc"
+#include "effects_control.inc"
+#include "mastering_control.inc"
+#include "compressor_control.inc"
+#include "frequency_dynamics_control.inc"
+#include "prime_time_control.inc"
+#include "pitch_control.inc"
+#include "parametric_eq_control.inc"
+#include "doppler_control.inc"
+#include "ambience_control.inc"
+#include "random_hall_control.inc"
+#include "spatial_control.inc"
+#include "random_hall_freeze.inc"
+
+void Controller::appendZ80(unsigned processor, std::uint8_t opcode, std::span<const std::uint8_t> data,
+                           std::uint8_t firstByte) {
+    if (nativeCommandCount == nativeCommands.size() || data.size() > nativeCommands.front().data.size()) {
+        fail("Native Z80 command buffer exceeded");
+        return;
+    }
+    auto& command = nativeCommands[nativeCommandCount++];
+    command.processor = processor;
+    command.opcode = opcode;
+    command.firstByte = firstByte;
+    command.size = static_cast<std::uint8_t>(data.size());
+    command.action = Z80Command::Action::Mailbox;
+    std::copy(data.begin(), data.end(), command.data.begin());
+}
+
+void Controller::advanceNativeEdit() {
+    if (usesHallControl() && current.parameter == 0 && nextNativeCommand > 0) {
+        const auto& done = nativeCommands[nextNativeCommand - 1];
+        if (done.opcode == 0x29) peakSubscribers |= 1u << done.processor;
+    }
+    if (nextNativeCommand < nativeCommandCount &&
+        nativeCommands[nextNativeCommand].action == Z80Command::Action::StartFreeze) {
+        armFreezeTask();
+        ++nextNativeCommand;
+    }
+    if (nativeFamily == ControlFamily::Pitch && applyPitchCommands()) return;
+    if (parametricEqCurves && applyEqCommands()) return;
+    if (nextNativeCommand == nativeCommandCount) {
+        nextNativeCommand = nativeCommandCount = 0;
+        editing = false;
+        emit(cursor, -1, ParameterDone, 0, current.parameter, current.value, 2);
+        return;
+    }
+
+    const auto& message = nativeCommands[nextNativeCommand];
+    if (message.action == Z80Command::Action::WaitForFreezeFilter &&
+        slaves[message.processor].cpu.value(0x1f06, 1)) {
+        nativeFreeze.editWake = irqNumber + 1;
+        return;
+    }
+    nativeFreeze.editWake = 0;
+    if (nativeFamily == ControlFamily::Pitch && !slaves[message.processor].interruptDone(cursor)) {
+        waitingSlave = message.processor;
+        return;
+    }
+    ++nextNativeCommand;
+    if (message.action == Z80Command::Action::ResetHall) {
+#ifdef LEX480_HALL_RESET_PROBE
+        beginNativeHallReset();
+#endif
+        return;
+    }
+    if (usesHallControl() || nativeFamily == ControlFamily::Ambience || nativeFamily == ControlFamily::RandomHall)
+        loadHallCommandData(message.processor, message.opcode);
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    // A Spread, Decay Optimization or startup command may replace the same address.
+    if (dabFeedback && (usesHallControl() || nativeFamily == ControlFamily::RandomHall || nativeFamily == ControlFamily::Ambience)
+        && (message.opcode == 0x07 || message.opcode == 0x08 || message.opcode == 0x37 || message.opcode == 0x38)
+        && message.firstByte == 1 && message.size >= 3) {
+        const auto offsetWord = (message.data[0] + hallWcsRotation) % words;
+        auto& write = delayAddressWrites[message.processor];
+        write = {};
+        lex480_hsp_expect_delay_address(hsp.get(), message.processor, offsetWord, 0, false);
+        const bool retuneReverbTaps = message.opcode == 0x07
+            && (current.parameter == hallPreDelay || current.parameter == hallSpread
+                || (nativeFamily == ControlFamily::RandomHall && current.parameter == randomHallDecayOptimization)
+                || (nativeFamily == ControlFamily::Ambience && (current.parameter == 9 || current.parameter == 10)));
+        if (retuneReverbTaps || message.opcode == 0x38) write.offsetWord = offsetWord;
+    }
+#endif
+    sendZ80(message.processor, message.opcode, std::span(message.data).first(message.size), message.firstByte);
+    waitingSlave = message.processor;
+}
+
 void Controller::queueEdit(const Lex480Edit& edit) {
     if (queuedEdits == maxEdits) {
         fail("Live edit queue is full");
@@ -803,6 +1287,7 @@ void Controller::queueEdit(const Lex480Edit& edit) {
 }
 
 void Controller::publishHostBus() {
+    auto& host = *legacyHost;
     for (const auto& write : host.captured()) {
         if (write.address == 0xc0015) {
             // SP0WR/ latches the two active-low INT inputs together.
@@ -838,6 +1323,7 @@ void Controller::publishHostBus() {
 }
 
 bool Controller::pitchHostWait() {
+    auto& host = *legacyHost;
     if (host.pc() == 0x89bde || host.pc() == 0x89be4) {
         // Both tests use the same word-clock line as the Z80 scheduler.
         const bool high = cursor % words < words / 2;
@@ -859,25 +1345,108 @@ bool Controller::pitchHostWait() {
     return false;
 }
 
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+bool Controller::smoothCoefficients(unsigned parameter) const noexcept {
+    if (usesHallControl() || nativeFamily == ControlFamily::RandomHall) {
+        if (parameter == hallSize) return false;
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+        const auto echoLimit = usesHallControl() ? hallFirstFilter : 15u;
+        const bool echoTime = parameter >= hallFirstEcho && parameter < echoLimit && (parameter - hallFirstEcho) % 2 == 0;
+        return parameter != hallPreDelay && parameter != hallSpread && !echoTime;
+#else
+        return true;
+#endif
+    }
+    switch (nativeFamily) {
+    case ControlFamily::Ambience:
+        return parameter != AmbienceControls::size && parameter < 9;
+    case ControlFamily::TwinDelays:
+        // The Z80 silences the tap before moving its address.
+        return parameter < delay1L || (parameter >= firstDelayFeedback && parameter != delayMaster);
+    case ControlFamily::Effects:
+        return true;
+    case ControlFamily::PrimeTime:
+        return parameter == 6 || parameter >= 15; // Mix, treble and pan.
+    case ControlFamily::Pitch:
+        return parameter >= 2 && parameter <= 4; // Feedback and mix.
+    case ControlFamily::Panorama:
+        return parameter < 5; // Input and gain controls.
+    default:
+        return masteringFamily != 0;
+    }
+}
+#endif
+
 void Controller::pumpHost() {
     if (fault) return;
+    if (nativeFreeze.slave >= 0 || (!editing && nativeFreezeRunnable())) {
+        if (nativeFreezeRunnable()) runNativeFreeze();
+        if (fault || nativeFreeze.slave >= 0) return;
+    }
     if (freeze.slave >= 0 || (!editing && freezeRunnable())) {
         if (freezeRunnable()) runFreeze();
         if (fault || freeze.slave >= 0) return;
     }
+    if (pitchSyncEdge) {
+        clockNativePitchSync();
+        return;
+    }
     if (waitingSlave >= 0 && !slaves[waitingSlave].interruptDone(cursor)) return;
+    if (freeze.foregroundWake > irqNumber) return;
+    if (nativeFreeze.editWake) {
+        if (nativeFreeze.editWake <= irqNumber) advanceNativeEdit();
+        return;
+    }
     if (!queuedEdits && !editing) return;
     const auto start = profiling ? Clock::now() : Clock::time_point{};
     const auto cpuStart = profiling ? threadNanos() : 0;
     if (waitingSlave >= 0) {
-        returnHost(0);
         waitingSlave = -1;
+        if (nativeCommandCount) {
+            advanceNativeEdit();
+            return;
+        }
+        returnHost(0);
     }
-    if (!editing) {
+#ifdef LEX480_HALL_RESET_PROBE
+    if (resetProbe.native && resetProbe.active) {
+        while (resetProbe.active && stepResetProbe() == ProbeStep::Retired) {}
+        if (!fault && !resetProbe.active) advanceNativeEdit();
+        return;
+    }
+#endif
+    if (parametricEqCurves && editing && nativeCommandCount) {
+        advanceNativeEdit();
+        return;
+    }
+    const bool startEdit = !editing;
+    if (startEdit) {
         current = editQueue[editHead];
         editHead = (editHead + 1) % maxEdits;
         --queuedEdits;
         editing = true;
+        if (current.parameter != lex480LarcActionEdit) {
+            const auto offset = 16 + 2 * current.parameter;
+            if (offset + 1 < record.size()) {
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                const auto prior = (unsigned{record[offset]} << 8) | record[offset + 1];
+                if (prior != current.value && smoothCoefficients(current.parameter))
+                    parameterSmoothing.beginCoefficients();
+#endif
+                record[offset] = static_cast<std::uint8_t>(current.value >> 8);
+                record[offset + 1] = static_cast<std::uint8_t>(current.value);
+            }
+        }
+        if (editTwinDelays() || editLargeHall() || editEffects() || editPrimeTime() || editAmbience() ||
+            editRandomHall() || editSpatialControl() || editPitch() || editDoppler() || editMastering() ||
+            editParametricEq() || editCompressor() || editFrequencyDynamics()) return;
+    }
+    if (!legacyHost) {
+        fail("No control path for native program", current.parameter);
+        return;
+    }
+    auto& host = *legacyHost;
+    if (startEdit) {
         if (current.parameter == lex480LarcActionEdit) {
             // Pitch SNC and Doppler PLAY use action 0 of their active LARC layout.
             emit(cursor, -1, ParameterStart, 0x07be76, current.parameter, current.value, 2);
@@ -886,14 +1455,9 @@ void Controller::pumpHost() {
             host.put(0xb808, 0, 4);
             host.put(0xb80c, 1, 4);
         } else {
-            const auto offset = 16 + 2 * current.parameter;
-            if (offset + 1 < record.size()) {
-                record[offset] = static_cast<std::uint8_t>(current.value >> 8);
-                record[offset + 1] = static_cast<std::uint8_t>(current.value);
-            }
             const bool randomInfinite = host.value(0xbe70, 2) == 0x67 &&
                 (freeze.live || host.value(0xbb3a, 2) == 64 || (current.parameter == 2 && current.value == 64));
-            if (pitchBoard || dopplerBoard || masteringFamily || randomInfinite) {
+            if (pitchBoard || dopplerBoard || masteringFamily || randomInfinite || useRomFader) {
                 // One iteration of the original record-load transaction.
                 // Whole-record redispatch replaces Glide with Fine, or
                 // re-applies finite feedback coefficients during Infinite.
@@ -940,8 +1504,17 @@ void Controller::pumpHost() {
             }
         }
 #endif
+        if (host.pc() == 0x9845e && host.value(0xbe70, 2) == 0x67 &&
+            host.value(host.reg(hostSp), 4) == 0x72cb6 && argument(0) == 1) {
+            // Foreground re-entry to Infinite can wait for the end of a
+            // previous Z80 filter transition on the same ROM sleep service.
+            host.setReg(hostD1, 1);
+            freeze.foregroundWake = irqNumber + 1;
+            returnHost(0);
+            return;
+        }
         if (pitchBoard && pitchHostWait()) return;
-        if (hostBusWatch == PcodeCpu::Watch::EqAperture &&
+        if (masteringFamily && hostBusWatch == PcodeCpu::Watch::SlaveAperture &&
             (host.pc() == 0x6e4a2 || host.pc() == 0x6ed98)) {
             // TST.B $1f06(A2) waits until the Z80 has consumed its command.
             const auto base = host.reg(hostA2);
@@ -975,6 +1548,7 @@ void Controller::pumpHost() {
             step += retired - 1;
             continue;
         }
+        if (hostBusWatch == PcodeCpu::Watch::PrimeAperture) supplyPrimeSlaveRead();
         if (!checkHostPc() || (!hostBoundary() && !host.step())) return;
         if (hostBusWatch != PcodeCpu::Watch::Off) publishHostBus();
     }
@@ -993,6 +1567,66 @@ void Controller::capturePeaks(const std::uint32_t* input, unsigned boundary, boo
     }
 }
 
+bool Controller::serviceRomPeak(std::uint64_t irq) {
+    auto& host = *legacyHost;
+    host.put(0xc0003, peak[0], 1);
+    host.put(0xc0004, peak[1], 1);
+    const auto pc = host.pc();
+    const auto registerCount = host.registerNames().size();
+    std::array<std::uint32_t, 32> registers;
+    if (registerCount > registers.size()) {
+        fail("Too many live host registers");
+        return false;
+    }
+    for (unsigned i = 0; i < registerCount; ++i) registers[i] = host.reg(i);
+    host.setWatch(PcodeCpu::Watch::Peak);
+    beginHost(0x6732e, 0xb600);
+    unsigned step = 0;
+    while (host.pc() != 0x671be && step++ < 500000 && !fault) {
+#ifdef LEX480_HALL_RESET_PROBE
+        // ROM's 067390 BNE exits the peak handler without slave DMA while
+        // the loader owns the aperture. The fixture restores its saved
+        // register context at either original ISR exit.
+        if (resetProbe.enabled && host.pc() == 0x67218 && host.value(0x421,1)) {
+            emit(irq,-1,ProbePeakExit,host.pc(),0x421,1,0);
+            break;
+        }
+#endif
+        if (!checkHostPc() || (!hostBoundary() && !host.step())) return false;
+    }
+    if (fault) return false;
+    if (host.pc() != 0x671be
+#ifdef LEX480_HALL_RESET_PROBE
+        && !(resetProbe.enabled && host.pc()==0x67218 && host.value(0x421,1))
+#endif
+    ) {
+        fail("68008 exceeded the peak ISR step bound", host.pc());
+        return false;
+    }
+    host.setWatch(hostBusWatch);
+    host.jump(pc);
+    for (unsigned i = 0; i < registerCount; ++i) host.setReg(i, registers[i]);
+    for (const auto& write : host.captured()) {
+        if (write.pc != 0x673a4 || write.size != 4) {
+            fail("Unexpected write from the original host peak handler", write.pc);
+            return false;
+        }
+        if (write.address == 0) {
+            emit(irq, -1, HostRam, write.pc, 0, write.value, 4);
+        } else {
+            const unsigned id = write.address == slaveBus[0] + 0x1ef0 ? 0 : 1;
+            auto& slave = slaves[id];
+            const std::array<std::uint8_t, 4> bytes{
+                static_cast<std::uint8_t>(write.value >> 24), static_cast<std::uint8_t>(write.value >> 16),
+                static_cast<std::uint8_t>(write.value >> 8), static_cast<std::uint8_t>(write.value)};
+            slave.cpu.putBytes(0x1ef0, bytes);
+            emit(slave.tick, id, PeakDma, write.pc, 0x1ef0, write.value, 4);
+        }
+    }
+    host.clearWrites();
+    return true;
+}
+
 unsigned Controller::timer(std::uint64_t deadline, const std::uint32_t* input) {
     unsigned boundary = 0;
     while (!fault) {
@@ -1003,13 +1637,16 @@ unsigned Controller::timer(std::uint64_t deadline, const std::uint32_t* input) {
         if (irq >= deadline) break;
         advance(irq);
 #ifdef LEX480_HALL_RESET_PROBE
-        if (resetProbe.enabled && host.reg(resetProbe.ipl) >= 5) {
-            if (!resetProbe.timerPending) emit(irq,-1,ProbeIrqPending,host.pc(),0x40005,5,0);
+        const auto resetPc = resetProbe.native && resetProbe.active ? resetProbe.writes[resetProbe.next].pc : 0;
+        const auto timerPc = legacyHost ? legacyHost->pc() : resetPc;
+        const bool masked = resetProbe.enabled && (legacyHost ? legacyHost->reg(resetProbe.ipl) >= 5 : resetProbe.masked);
+        if (masked) {
+            if (!resetProbe.timerPending) emit(irq,-1,ProbeIrqPending,timerPc,0x40005,5,0);
             resetProbe.timerPending = true;
             break;
         }
         if (resetProbe.timerPending) {
-            emit(irq,-1,ProbeIrqService,host.pc(),0x40005,5,0);
+            emit(irq,-1,ProbeIrqService,timerPc,0x40005,5,0);
             resetProbe.timerPending = false;
         }
 #endif
@@ -1020,61 +1657,19 @@ unsigned Controller::timer(std::uint64_t deadline, const std::uint32_t* input) {
         const auto start = profiling ? Clock::now() : Clock::time_point{};
         const auto cpuStart = profiling ? threadNanos() : 0;
         emit(irq, -1, DuartIrq, 0x67324, 0x40005, 0x08);
-        host.put(0xc0003, peak[0], 1);
-        host.put(0xc0004, peak[1], 1);
-        const auto pc = host.pc();
-        const auto registerCount = host.registerNames().size();
-        std::array<std::uint32_t, 32> registers;
-        if (registerCount > registers.size()) {
-            fail("Too many live host registers");
-            return boundary;
-        }
-        for (unsigned i = 0; i < registerCount; ++i) registers[i] = host.reg(i);
-        host.setWatch(PcodeCpu::Watch::Peak);
-        beginHost(0x6732e, 0xb600);
-        unsigned step = 0;
-        while (host.pc() != 0x671be && step++ < 500000 && !fault) {
+        if (legacyHost) {
+            if (!serviceRomPeak(irq)) return boundary;
 #ifdef LEX480_HALL_RESET_PROBE
-            // ROM's 067390 BNE exits the peak handler without slave DMA while
-            // the loader owns the aperture. The fixture restores its saved
-            // register context at either original ISR exit.
-            if (resetProbe.enabled && host.pc() == 0x67218 && host.value(0x421,1)) {
-                emit(irq,-1,ProbePeakExit,host.pc(),0x421,1,0);
-                break;
-            }
+        } else if (resetProbe.loaderGuard) {
+            emit(irq, -1, ProbePeakExit, 0x67218, 0x421, 1, 0);
 #endif
-            if (!checkHostPc() || (!hostBoundary() && !host.step())) return boundary;
+        } else if (usesHallControl() || usesFrequencyDynamicsControl()) {
+            serviceSlavePeaks();
+        } else {
+            // These programs sample input peaks on IRQ5 and have no DSP peak subscriptions.
+            const auto peakWord = (std::uint32_t{peak[0]} << 24) | (std::uint32_t{peak[1]} << 16);
+            emit(irq, -1, InputPeak, 0, 0, peakWord, 4);
         }
-        if (fault) return boundary;
-        if (host.pc() != 0x671be
-#ifdef LEX480_HALL_RESET_PROBE
-            && !(resetProbe.enabled && host.pc()==0x67218 && host.value(0x421,1))
-#endif
-        ) {
-            fail("68008 exceeded the peak ISR step bound", host.pc());
-            return boundary;
-        }
-        host.setWatch(hostBusWatch);
-        host.jump(pc);
-        for (unsigned i = 0; i < registerCount; ++i) host.setReg(i, registers[i]);
-        for (const auto& write : host.captured()) {
-            if (write.pc != 0x673a4 || write.size != 4) {
-                fail("Unexpected write from the original host peak handler", write.pc);
-                return boundary;
-            }
-            if (write.address == 0) {
-                emit(irq, -1, HostRam, write.pc, 0, write.value, 4);
-            } else {
-                const unsigned id = write.address == slaveBus[0] + 0x1ef0 ? 0 : 1;
-                auto& slave = slaves[id];
-                const std::array<std::uint8_t, 4> bytes{
-                    static_cast<std::uint8_t>(write.value >> 24), static_cast<std::uint8_t>(write.value >> 16),
-                    static_cast<std::uint8_t>(write.value >> 8), static_cast<std::uint8_t>(write.value)};
-                slave.cpu.putBytes(0x1ef0, bytes);
-                emit(slave.tick, id, PeakDma, write.pc, 0x1ef0, write.value, 4);
-            }
-        }
-        host.clearWrites();
         peak.fill(0);
         ++irqNumber;
         ++ticks;
@@ -1117,11 +1712,17 @@ unsigned Controller::audio(std::uint64_t start, const std::uint32_t* input, std:
         if (produced) {
             if ((!haveContext || context[0] != previous || context[1] != last || context[2] != raw) &&
                 !prepareHsp(frame - 1)) return written;
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            lex480_hsp_control_frame(hsp.get(), frame - 1, parameterSmoothing.wasTracking(frame - 1));
+#endif
             HspRenderError detail;
             if (!lex480_hsp_render(hsp.get(), lastInput.data(), output + 2 * written, 1, &detail)) {
                 hspRenderFault(frame - 1, detail);
                 return written;
             }
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            parameterSmoothing.applyResetEnvelope(frame - 1, output + 2 * written);
+#endif
             ++written;
             previous = last;
         }
@@ -1175,8 +1776,8 @@ unsigned Controller::feedbackFrame(const std::uint32_t* input, std::int32_t* out
     }();
     std::array<const unsigned char*, 2> pages{};
 #endif
-    const auto* xfer = host.ram().data() + 0xc0010;
-    std::uint32_t xregIn = 0;
+    const auto* xfer = legacyHost ? legacyHost->ram().data() + 0xc0010 : nullptr;
+    std::uint32_t xregIn = nativeXreg >> 6;
     for (unsigned index = 0; index < words; ++index) {
         const auto tick = start + index;
         if (tick == fence) {
@@ -1210,7 +1811,8 @@ unsigned Controller::feedbackFrame(const std::uint32_t* input, std::int32_t* out
             }
             if (fault) return 0;
             // Host RAM changes only at the scheduling boundary above.
-            xregIn = (std::uint32_t{xfer[0]} | (std::uint32_t{xfer[1]} << 8) | (std::uint32_t{xfer[2]} << 16)) >> 6;
+            if (xfer)
+                xregIn = (std::uint32_t{xfer[0]} | (std::uint32_t{xfer[1]} << 8) | (std::uint32_t{xfer[2]} << 16)) >> 6;
         }
 
         const std::array fetched{streams[0][index], streams[1][index]};
@@ -1280,7 +1882,8 @@ int Controller::render(const std::uint32_t* input, std::int32_t* output, unsigne
     for (unsigned i = 0; i < editCount; ++i) {
         const auto& edit = edits[i];
         const bool validWord = edit.parameter == lex480LarcActionEdit
-            ? (pitchBoard || dopplerBoard) && edit.value == 1
+            ? (pitchBoard || dopplerBoard || nativeFamily == ControlFamily::Pitch ||
+               nativeFamily == ControlFamily::Doppler) && edit.value == 1
             : edit.value <= 0xffff && edit.parameter < faderWords;
         if (edit.offset >= count || (i > 0 && edit.offset < edits[i - 1].offset) || !validWord) {
             fail("Invalid native automation offset, order, index or value");
@@ -1297,8 +1900,8 @@ int Controller::render(const std::uint32_t* input, std::int32_t* output, unsigne
     profiling = metrics;
     if (metrics) *metrics = {};
     automation = editing || queuedEdits;
-    const auto hostInstructions = host.instructions;
-    const auto specializedInstructions = host.specializedInstructions;
+    const auto hostInstructions = legacyHost ? legacyHost->instructions : 0;
+    const auto specializedInstructions = legacyHost ? legacyHost->specializedInstructions : 0;
     const auto z80Instructions = slaves[0].cpu.instructions + slaves[1].cpu.instructions;
     const auto z80Specialized = slaves[0].cpu.specializedInstructions + slaves[1].cpu.specializedInstructions;
     blockStart = frames;
@@ -1309,14 +1912,24 @@ int Controller::render(const std::uint32_t* input, std::int32_t* output, unsigne
         if (fault) return -1;
         const auto* frameInput = input + 2 * i;
         if (dabFeedback) {
-            written += traceEvents ? feedbackFrame<true>(frameInput, output + 2 * written)
-                                   : feedbackFrame<false>(frameInput, output + 2 * written);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            lex480_hsp_control_frame(hsp.get(), frames, parameterSmoothing.observeCoefficients(frames));
+#endif
+            const auto rendered = traceEvents ? feedbackFrame<true>(frameInput, output + 2 * written)
+                                              : feedbackFrame<false>(frameInput, output + 2 * written);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            if (rendered) parameterSmoothing.applyResetEnvelope(frames - 1, output + 2 * written);
+#endif
+            written += rendered;
         } else {
             const auto end = (frames + 1) * words;
             const auto irqBoundary = timer(end, frameInput);
             if (!fault) advance(end);
             for (unsigned id = 0; id < slaves.size(); ++id) advanceWcs(id, end);
             capturePeaks(frameInput, irqBoundary, false);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            parameterSmoothing.capture(frames);
+#endif
         }
         if (fault) return -1;
         ++frames;
@@ -1328,8 +1941,10 @@ int Controller::render(const std::uint32_t* input, std::int32_t* output, unsigne
         if (fault) return -1;
     }
     if (metrics) {
-        metrics->hostInstructions = host.instructions - hostInstructions;
-        metrics->hostSpecializedInstructions = host.specializedInstructions - specializedInstructions;
+        if (legacyHost) {
+            metrics->hostInstructions = legacyHost->instructions - hostInstructions;
+            metrics->hostSpecializedInstructions = legacyHost->specializedInstructions - specializedInstructions;
+        }
         metrics->z80Instructions = slaves[0].cpu.instructions + slaves[1].cpu.instructions - z80Instructions;
         metrics->z80SpecializedInstructions = slaves[0].cpu.specializedInstructions +
             slaves[1].cpu.specializedInstructions - z80Specialized;
@@ -1352,16 +1967,17 @@ const char* Controller::errorText() const {
 void Controller::snapshot(int id, Lex480CpuState* state) const {
     *state = {};
     if (id < -1 || id >= static_cast<int>(slaves.size())) return;
-    const auto& cpu = id < 0 ? host : slaves[id].cpu;
     if (id < 0) {
         state->tick = cursor;
         state->irqCount = irqNumber;
+        if (!legacyHost) return;
     } else {
         const auto& slave = slaves[id];
         state->tick = slave.tick;
         state->irqReturn = slave.irqReturn;
         state->irqPending = slave.irqPending;
     }
+    const auto& cpu = id < 0 ? *legacyHost : slaves[id].cpu;
     state->pc = cpu.pc();
     state->instructions = cpu.instructions;
     state->interruptibleAt = cpu.interruptibleAt;
@@ -1399,6 +2015,44 @@ Lex480Controller* lex480_controller_create_with_rom(const char* prepared, const 
         std::snprintf(error, capacity, "%s", failure.what());
         return nullptr;
     }
+}
+
+Lex480Controller* lex480_controller_create_factory_control(const char* prepared, const std::uint16_t* rows,
+                                                            const std::uint16_t* candidates, const lex480::rom::Images* imported,
+                                                            unsigned programNumber, Lex480FactoryControlMode mode,
+                                                            char* error, std::size_t capacity) {
+    try {
+        if (!programNumber) throw std::runtime_error("Invalid V4.10 factory program number");
+        return new Lex480Controller(prepared, rows, candidates, imported, programNumber, mode);
+    } catch (const std::exception& failure) {
+        std::snprintf(error, capacity, "%s", failure.what());
+        return nullptr;
+    }
+}
+
+Lex480Controller* lex480_controller_create_twin_delays(const char* prepared, const std::uint16_t* rows,
+                                                       const std::uint16_t* candidates, const lex480::rom::Images* imported,
+                                                       unsigned programNumber, Lex480TwinDelaysMode mode,
+                                                       char* error, std::size_t capacity) {
+    if (!lex480::rom::isTwinDelaysProgram(programNumber)) {
+        std::snprintf(error, capacity, "%s", "Invalid Twin Delays factory number");
+        return nullptr;
+    }
+    return lex480_controller_create_factory_control(prepared, rows, candidates, imported, programNumber,
+                                                     mode, error, capacity);
+}
+
+Lex480Controller* lex480_controller_create_double_delay(const char* prepared, const std::uint16_t* rows,
+                                                        const std::uint16_t* candidates, const lex480::rom::Images* imported,
+                                                        Lex480DoubleDelayMode mode, char* error, std::size_t capacity) {
+    return lex480_controller_create_twin_delays(prepared, rows, candidates, imported, 52, mode, error, capacity);
+}
+
+Lex480Controller* lex480_controller_create_large_hall(const char* prepared, const std::uint16_t* rows,
+                                                      const std::uint16_t* candidates, const lex480::rom::Images* imported,
+                                                      Lex480LargeHallMode mode, char* error, std::size_t capacity) {
+    return lex480_controller_create_factory_control(prepared, rows, candidates, imported,
+                                                     lex480::rom::largeHallProgram, mode, error, capacity);
 }
 
 void lex480_controller_destroy(Lex480Controller* board) { delete board; }

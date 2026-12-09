@@ -85,6 +85,18 @@ int auditFactory(const char* binary, const char* input, const char* planPath,
                 if (!(cmd >> active) || state.romStatus != id || state.romReady != active)
                     throw std::runtime_error("Unexpected ROM state " + std::to_string(state.romStatus) +
                                              "/" + std::to_string(state.romReady) + " in " + line);
+            } else if (op == "reject-preset") {
+                std::string label;
+                if (!std::getline(cmd >> std::ws, label)) throw std::runtime_error("Missing factory name");
+                AUPreset preset{static_cast<SInt32>(id), nullptr};
+                if (unit.setProperty(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, &preset, sizeof(preset))
+                    != kAudioUnitErr_InvalidPropertyValue) throw std::runtime_error("Closed factory number accepted");
+                const auto name = CFStringCreateWithCString(nullptr, label.c_str(), kCFStringEncodingUTF8);
+                AudioUnitParameterValueFromString request{1, name, 0};
+                bytes = sizeof(request);
+                const auto result = unit.getProperty(kAudioUnitProperty_ParameterValueFromString, &request, &bytes);
+                CFRelease(name);
+                if (result != kAudioUnitErr_InvalidParameterValue) throw std::runtime_error("Closed factory name accepted");
             } else if (op == "schedule-program") {
                 unsigned offset;
                 if (!(cmd >> offset)) throw std::runtime_error("Missing sample offset");
@@ -191,7 +203,26 @@ int auditFactory(const char* binary, const char* input, const char* planPath,
     return 0;
 }
 
-int auditProgramMenu(const char* binary) {
+void printFactoryParameters(ProbeInstance& unit, unsigned position) {
+    std::array<AudioUnitParameterID, 256> ids{};
+    UInt32 bytes = sizeof(ids);
+    check(unit.getProperty(kAudioUnitProperty_ParameterList, ids.data(), &bytes), "Factory parameter IDs");
+    const auto count = bytes / sizeof(ids.front());
+    for (unsigned n = 0; n < count; ++n) {
+        const auto id = ids[n];
+        AudioUnitParameterInfo info{};
+        float value{};
+        bytes = sizeof(info);
+        check(unit.getProperty(kAudioUnitProperty_ParameterInfo, &info, &bytes, id), "Factory parameter metadata");
+        check(unit.getParameter(id, &value), "Factory value");
+        std::cout << "parameter\t" << position << '\t' << id << '\t' << info.name << '\t' << info.unit
+                  << '\t' << info.flags << '\t' << info.clumpID << '\t' << std::bit_cast<UInt32>(info.minValue)
+                  << '\t' << std::bit_cast<UInt32>(info.maxValue) << '\t' << std::bit_cast<UInt32>(info.defaultValue)
+                  << '\t' << std::bit_cast<UInt32>(value) << '\t' << parameterText(unit, id, nullptr) << '\n';
+    }
+}
+
+int auditProgramMenu(const char* binary, bool includeParameters = false) {
     ProbeInstance unit(factoryFor(binary, false), description(false), false);
     CFArrayRef names = nullptr, presets = nullptr;
     AudioUnitParameterInfo info{};
@@ -203,11 +234,25 @@ int auditProgramMenu(const char* binary) {
     check(unit.getProperty(kAudioUnitProperty_FactoryPresets, &presets, &bytes), "Factory menu");
     const auto count = CFArrayGetCount(names);
     std::cout << "Program " << count << ", FactoryPresets " << CFArrayGetCount(presets) << '\n';
-    if (count < 3 || count != CFArrayGetCount(presets) || info.unit != kAudioUnitParameterUnit_Indexed ||
+    if (count < 3 || count < CFArrayGetCount(presets) || info.unit != kAudioUnitParameterUnit_Indexed ||
         info.minValue != 0 || info.maxValue != count-1) throw std::runtime_error("Program omits factory slots");
+    CFIndex factoryIndex = 0;
     for (unsigned i = 0; i < count; ++i) {
-        const auto* preset = static_cast<const AUPreset*>(CFArrayGetValueAtIndex(presets,i));
         auto name = static_cast<CFStringRef>(CFArrayGetValueAtIndex(names,i));
+        if (CFEqual(name, CFSTR("Unavailable"))) {
+            AudioUnitParameterEvent event{};
+            event.scope = kAudioUnitScope_Global;
+            event.parameter = 1;
+            event.eventType = kParameterEvent_Immediate;
+            event.eventValues.immediate = {0, static_cast<float>(i)};
+            if (unit.setParameter(1, i) != kAudioUnitErr_InvalidParameterValue ||
+                unit.schedule(&event, 1) != kAudioUnitErr_InvalidParameterValue)
+                throw std::runtime_error("Reserved Program accepted");
+            std::cout << "reserved\t" << i << "\tUnavailable\n";
+            continue;
+        }
+        if (factoryIndex == CFArrayGetCount(presets)) throw std::runtime_error("Missing factory preset");
+        const auto* preset = static_cast<const AUPreset*>(CFArrayGetValueAtIndex(presets, factoryIndex++));
         char title[80];
         if (!CFEqual(name, preset->presetName) || !CFStringGetCString(name,title,sizeof(title),kCFStringEncodingUTF8))
             throw std::runtime_error("Incorrect menu label");
@@ -223,7 +268,9 @@ int auditProgramMenu(const char* binary) {
         CFRelease(current.presetName);
         if (!ok) throw std::runtime_error("Program selected a different factory slot");
         std::cout << i << '\t' << preset->presetNumber << '\t' << title << '\n';
+        if (includeParameters) printFactoryParameters(unit, i);
     }
+    if (factoryIndex != CFArrayGetCount(presets)) throw std::runtime_error("Unexpected factory preset");
     for (float v : {-1.0f, .5f, float(count), NAN})
         if (unit.setParameter(1,v) != kAudioUnitErr_InvalidParameterValue) throw std::runtime_error("Invalid Program accepted");
     CFRelease(names);

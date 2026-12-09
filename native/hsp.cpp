@@ -1,4 +1,7 @@
 #include "hsp_api.hpp"
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+#include "parameter_smoothing.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -8,6 +11,7 @@
 #include <cstring>
 #include <new>
 #include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -20,7 +24,12 @@ constexpr std::uint32_t unknownBit = 1u << 31;
 constexpr std::int32_t signBit = 0x20000;
 
 enum class Operation : std::uint8_t { Unity = 1, SingleMultiply, First, Last, Middle };
-enum class MemoryCycle : std::uint8_t { Read = 1, Input, Write, Transfer };
+enum class MemoryCycle : std::uint8_t {
+    Read = 1, Input, Write, Transfer,
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    SmoothRead,
+#endif
+};
 enum Flag : std::uint8_t {
     SourceIsAccumulator = 1, TransferClock = 2, Negate = 4, Accumulate = 8,
     WetRead = 16, WetWrite = 32, Capture = 64, WetPassiveRead = 128,
@@ -43,6 +52,8 @@ struct Slot {
     std::uint8_t wetAddress;
 };
 static_assert(sizeof(Slot) == 12);
+
+#include "hsp_aot_forms.hpp"
 
 // U106 and U107 share WET address/control. Both ARUs can receive one
 // source from that bus when the latches select the same read and neither
@@ -101,26 +112,53 @@ struct Aru {
         accumulator = std::clamp(result, -signBit, signBit - 1);
     }
 
-    template<bool TrackUnknown>
-    std::uint32_t execute(const Slot& slot, bool holdWideOperand) {
-        registers[slot.wa] = pendingDab;
-        if (slot.flags & TransferClock) {
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    void finishCoefficient(const Slot& slot, int sample, int gain, unsigned shift, int addend, bool known,
+                           lex480::CoefficientRamp& ramp, std::uint64_t frame, unsigned productType, bool addendKnown, bool observe) {
+        const auto flags = slot.flags & (Accumulate | SourceIsAccumulator);
+        const auto form = (productType << 16) | (flags << 10) | (slot.ra << 5) | shift;
+        const auto factor = ramp.process(slot.flags & Negate ? -gain : gain, form, frame, observe);
+        const auto product = static_cast<int>((static_cast<std::int64_t>(sample) * factor)
+                                             >> (shift + lex480::CoefficientRamp::fractionalBits));
+        const auto result = (slot.flags & Accumulate) ? product + addend : product;
+        accumulator = std::clamp(result, -signBit, signBit - 1);
+        accumulatorKnown = (!factor || known) && (!(slot.flags & Accumulate) || addendKnown);
+    }
+    unsigned middleDigit = 0;
+#endif
+
+    template<bool TrackUnknown, std::uint32_t Form>
+    [[gnu::always_inline]] std::uint32_t executeCode(const Slot& slot, bool holdWideOperand
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                          , lex480::CoefficientRamp* ramp, std::uint64_t frame, bool observe
+#endif
+    ) {
+        constexpr auto fields = fixedSlot(Form, 0, 0);
+        const auto& shape = Form == 0 ? slot : fields;
+        registers[shape.wa] = pendingDab;
+        if (shape.flags & TransferClock) {
             transfer = static_cast<std::uint32_t>(accumulator) & sampleMask;
             if constexpr (TrackUnknown) transfer |= accumulatorKnown ? 0u : unknownBit;
         }
-        const auto operandCode = registers[slot.ra];
+        const auto operandCode = registers[shape.ra];
         const auto registerKnown = (operandCode & unknownBit) == 0;
-        const auto source = (slot.flags & SourceIsAccumulator) ? accumulator : signedCode(operandCode);
-        const auto sourceKnown = (slot.flags & SourceIsAccumulator) ? accumulatorKnown : registerKnown;
-        switch (slot.operation) {
+        const auto source = (shape.flags & SourceIsAccumulator) ? accumulator : signedCode(operandCode);
+        const auto sourceKnown = (shape.flags & SourceIsAccumulator) ? accumulatorKnown : registerKnown;
+        switch (shape.operation) {
         case Operation::Unity:
             accumulator = source;
             if constexpr (TrackUnknown) accumulatorKnown = sourceKnown;
             break;
         case Operation::SingleMultiply:
-            finishProduct(slot, signedCode(operandCode) * slot.digit, slot.shift, accumulator);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            if (ramp) {
+                finishCoefficient(slot, signedCode(operandCode), slot.digit, shape.shift, accumulator, registerKnown, *ramp, frame, 1, accumulatorKnown, observe);
+                break;
+            }
+#endif
+            finishProduct(shape, signedCode(operandCode) * slot.digit, shape.shift, accumulator);
             if constexpr (TrackUnknown) accumulatorKnown = (!slot.digit || registerKnown) &&
-                (!(slot.flags & Accumulate) || accumulatorKnown);
+                (!(shape.flags & Accumulate) || accumulatorKnown);
             break;
         case Operation::First:
             operand = source;
@@ -133,6 +171,9 @@ struct Aru {
             if (!hasFirst) return MissingFirst;
             if (hasMiddle) return RepeatedMiddle;
             if (holdWideOperand) {
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                middleDigit = slot.digit;
+#endif
                 // The Mastering filters keep the multiplicand across the
                 // coefficient reload. U80 still selects the final addend.
                 widePartial = operand * (lowDigit + (slot.digit << 5));
@@ -150,25 +191,85 @@ struct Aru {
         case Operation::Last:
             if (!hasFirst) return MissingFirst;
             if (hasMiddle) {
-                finishProduct(slot, widePartial + operand * (slot.digit << 4), slot.shift + 4, source);
-                if constexpr (TrackUnknown) accumulatorKnown = partialKnown && (operandKnown || !slot.digit) &&
-                    (!(slot.flags & Accumulate) || sourceKnown);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                if (ramp && holdWideOperand) {
+                    const auto gain = lowDigit + (middleDigit << 5) + (slot.digit << 4);
+                    finishCoefficient(slot, operand, gain, shape.shift + 4, source, operandKnown, *ramp, frame, 3, sourceKnown, observe);
+                } else
+#endif
+                {
+                    finishProduct(shape, widePartial + operand * (slot.digit << 4), shape.shift + 4, source);
+                    if constexpr (TrackUnknown) accumulatorKnown = partialKnown && (operandKnown || !slot.digit) &&
+                        (!(shape.flags & Accumulate) || sourceKnown);
+                }
             } else {
                 const auto gain = lowDigit | slot.digit;
-                finishProduct(slot, operand * gain, slot.shift, source);
-                if constexpr (TrackUnknown) accumulatorKnown = (operandKnown || !gain) &&
-                    (!(slot.flags & Accumulate) || sourceKnown);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                if (ramp) {
+                    finishCoefficient(slot, operand, gain, shape.shift, source, operandKnown, *ramp, frame, 2, sourceKnown, observe);
+                } else
+#endif
+                {
+                    finishProduct(shape, operand * gain, shape.shift, source);
+                    if constexpr (TrackUnknown) accumulatorKnown = (operandKnown || !gain) &&
+                        (!(shape.flags & Accumulate) || sourceKnown);
+                }
             }
             hasFirst = false;
             break;
         }
         return 0;
     }
+
+    template<bool TrackUnknown>
+    std::uint32_t execute(const Slot& slot, bool holdWideOperand
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                          , lex480::CoefficientRamp* ramp, std::uint64_t frame, bool observe
+#endif
+    ) {
+        return executeCode<TrackUnknown, 0>(slot, holdWideOperand
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                                            , ramp, frame, observe
+#endif
+        );
+    }
 };
+
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+constexpr unsigned delayRampSamples = 96;
+constexpr int delayRampUnity = 8192;
+constexpr auto delayRampEnvelope = [] {
+    std::array<int, delayRampSamples + 1> weights{};
+    constexpr std::uint64_t length = delayRampSamples;
+    constexpr auto denominator = length * length * length;
+    for (std::uint64_t i = 0; i <= length; ++i) {
+        const auto numerator = delayRampUnity * i * i * (3 * length - 2 * i);
+        weights[i] = static_cast<int>((numerator + denominator / 2) / denominator);
+    }
+    return weights;
+}();
+
+struct DelayRamp {
+    std::int32_t delta = 0;
+    std::uint16_t target = 0, priorDelay = 0;
+    std::uint8_t remaining = 0;
+    bool armed = false, start = false;
+
+    std::int32_t correction() const noexcept {
+        return (delta * delayRampEnvelope[remaining]) >> 13;
+    }
+};
+#endif
 
 struct Board {
     std::array<Slot, 2 * words> slots{};
     std::array<Aru, 2> aru{};
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    std::array<std::array<lex480::CoefficientRamp, words>, 2> coefficientRamps{};
+    std::uint64_t coefficientFrame = 0;
+    bool watchCoefficients = false;
+    unsigned activeCoefficientRamps = 0;
+#endif
     // Bits 17:0 hold the sample code. The top bit records an unknown input.
     std::array<std::array<std::uint32_t, addressMask + 1>, 2> dam{};
     std::array<std::uint32_t, 2> wetLatches{};
@@ -208,6 +309,20 @@ struct Board {
 #endif
     // Keep the frame-plan storage after the word-clock state used by Large Hall.
     std::array<PagePlan, 2> pagePlans{};
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    std::array<std::uint8_t, words> delayRampMask{};
+    std::array<std::array<DelayRamp, words>, 2> delayRamps{};
+#endif
+
+#ifdef LEX480_HSP_AOT
+    using ClockKernel = unsigned (*)(Board&, std::array<Slot, 2>&, const std::uint32_t*, std::uint32_t);
+    using FrameKernel = bool (*)(Board&, const std::uint32_t*, unsigned, HspRenderError*);
+    std::array<ClockKernel, words> clockKernels{};
+    FrameKernel frameKernel = nullptr;
+
+    static ClockKernel findClockKernel(std::uint64_t form) noexcept;
+    static FrameKernel findFrameKernel(const Slot* plan) noexcept;
+#endif
 
     void captureDab(unsigned slave, std::int32_t* captured) {
         const auto signal = aru[slave].pendingDab;
@@ -218,6 +333,12 @@ struct Board {
     }
 
     void install(const Slot* plan) {
+#ifdef LEX480_HSP_AOT_COLLECT
+        collectFrame(plan);
+#endif
+#ifdef LEX480_HSP_AOT
+        frameKernel = findFrameKernel(plan);
+#endif
         std::copy_n(plan, slots.size(), slots.begin());
         if (!installed) {
             for (unsigned index = 0; index < 2; ++index)
@@ -235,22 +356,124 @@ struct Board {
         }
     }
 
-    template<bool TrackUnknown = false>
-    std::uint32_t runSlot(const Slot& slot, const std::uint32_t* input, std::uint32_t xregIn = 0) {
-        const auto slave = slot.slave;
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    void updateDelayRampMask(unsigned slave, unsigned index) noexcept {
+        const auto& ramp = delayRamps[slave][index];
+        const auto bit = static_cast<std::uint8_t>(1u << slave);
+        if (ramp.armed || ramp.remaining || ramp.start)
+            delayRampMask[index] |= bit;
+        else
+            delayRampMask[index] &= static_cast<std::uint8_t>(~bit);
+    }
+
+    void selectSmoothedDelayRead(std::array<Slot, 2>& decoded, const std::array<Slot, 2>* old,
+                            unsigned index, unsigned mask) noexcept {
+        for (auto& slot : decoded) {
+            if (!(mask & (1u << slot.slave))) continue;
+            auto& ramp = delayRamps[slot.slave][index];
+            if (slot.memory == MemoryCycle::Read) {
+                if (ramp.armed && slot.delay == ramp.target) {
+                    ramp.armed = false;
+                    if (old) {
+                        const auto& prior = (*old)[(*old)[0].slave == slot.slave ? 0 : 1];
+                        if ((prior.memory == MemoryCycle::Read || prior.memory == MemoryCycle::SmoothRead)
+                            && prior.delay != slot.delay) {
+                            ramp.priorDelay = prior.delay;
+                            ramp.start = true;
+                        }
+                    }
+                }
+                if (ramp.remaining || ramp.start) slot.memory = MemoryCycle::SmoothRead;
+            } else {
+                ramp.remaining = 0;
+                ramp.start = false;
+            }
+            updateDelayRampMask(slot.slave, index);
+        }
+    }
+
+    std::uint32_t readDam(unsigned slave, unsigned address) const noexcept {
+        return clearedPages[slave][address / pageWords] ? 0u : dam[slave][address];
+    }
+
+    [[gnu::noinline]] std::uint32_t readSmoothedDelay(Slot& slot, unsigned index, unsigned address) noexcept {
+        auto& ramp = delayRamps[slot.slave][index];
+        const auto sample = readDam(slot.slave, address);
+        if (ramp.start) {
+            ramp.start = false;
+            // Both taps are read at the same sample time. A new edit can carry over
+            // the unexpired correction from an earlier edit on the same line.
+            const auto prior = readDam(slot.slave, (position - ramp.priorDelay) & addressMask);
+            if ((prior | sample) & unknownBit) {
+                ramp.remaining = 0;
+            } else {
+                const auto oldLevel = std::clamp(signedCode(prior) + ramp.correction(), -signBit, signBit - 1);
+                ramp.delta = oldLevel - signedCode(sample);
+                ramp.remaining = ramp.delta ? delayRampSamples : 0;
+            }
+        }
+        auto corrected = sample;
+        if (ramp.remaining) {
+            const auto level = std::clamp(signedCode(sample) + ramp.correction(), -signBit, signBit - 1);
+            corrected = (static_cast<std::uint32_t>(level) & sampleMask) | (sample & unknownBit);
+            --ramp.remaining;
+        }
+        if (!ramp.remaining) {
+            slot.memory = MemoryCycle::Read;
+            updateDelayRampMask(slot.slave, index);
+        }
+        return corrected;
+    }
+#endif
+
+    template<bool TrackUnknown, bool WithCoefficientRamps, std::uint32_t Form>
+    [[gnu::always_inline]] std::uint32_t runSlotCode(Slot& slot, const std::uint32_t* input, std::uint32_t xregIn = 0,
+                          [[maybe_unused]] unsigned index = 0) {
+        constexpr auto fields = fixedSlot(Form, 0, 0);
+        const auto& shape = Form == 0 ? slot : fields;
+        const auto slave = shape.slave;
         auto& unit = aru[slave];
-        if (const auto reason = unit.execute<TrackUnknown>(slot, holdWideOperand))
-            return reason;
+        std::uint32_t reason;
+        static_assert(Form == 0 || !WithCoefficientRamps);
+        if constexpr (Form != 0) {
+            reason = unit.executeCode<TrackUnknown, Form>(slot, holdWideOperand
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                                                         , nullptr, 0, false
+#endif
+            );
+        } else
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+        if constexpr (WithCoefficientRamps) {
+            auto& ramp = coefficientRamps[slave][index];
+            const bool active = ramp.remaining != 0;
+            reason = unit.execute<TrackUnknown>(slot, holdWideOperand,
+                watchCoefficients || active ? &ramp : nullptr, coefficientFrame, watchCoefficients);
+            if (ramp.lastFrame != coefficientFrame) ramp.remaining = 0;
+            activeCoefficientRamps += static_cast<unsigned>(ramp.remaining != 0);
+            activeCoefficientRamps -= static_cast<unsigned>(active);
+        } else {
+            reason = unit.execute<TrackUnknown>(slot, holdWideOperand, nullptr, 0, false);
+        }
+#else
+        reason = unit.execute<TrackUnknown>(slot, holdWideOperand);
+#endif
+        if (reason) return reason;
 
         const auto address = (position - slot.delay) & addressMask;
         const auto page = address / pageWords;
         std::uint32_t dab = unit.transfer;
-        switch (slot.memory) {
+        switch (shape.memory) {
         case MemoryCycle::Read: {
             dab = clearedPages[slave][page] ? 0u : dam[slave][address];
             if constexpr (!TrackUnknown) dab &= sampleMask;
             break;
         }
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+        case MemoryCycle::SmoothRead: [[unlikely]]
+            dab = readSmoothedDelay(slot, index, address);
+            if constexpr (!TrackUnknown) dab &= sampleMask;
+            break;
+#endif
         case MemoryCycle::Write: {
             beginWrite(slave, page);
             auto& cell = dam[slave][address];
@@ -265,10 +488,10 @@ struct Board {
             break;
         }
 
-        if (slot.flags & WetRead) {
-            if (slot.memory != MemoryCycle::Input)
+        if (shape.flags & WetRead) {
+            if (shape.memory != MemoryCycle::Input)
                 return TwoDrivers;
-            const auto select = slot.wetAddress;
+            const auto select = shape.wetAddress;
             if (select >= 0x10 && select <= 0x11) {
                 dab = wetLatches[select - 0x10];
             } else if (select >= 0x1c && select <= 0x1d) {
@@ -278,15 +501,15 @@ struct Board {
             } else {
                 return WetReadAddress;
             }
-        } else if (slot.memory == MemoryCycle::Input) {
+        } else if (shape.memory == MemoryCycle::Input) {
             if constexpr (!TrackUnknown) return NoDriver;
             // A disabled input is electrically unspecified. Carry that
             // dependency until replaced, or reject it at an observable port.
             dab = unknownBit;
         }
 
-        if (slot.flags & WetWrite) {
-            const auto select = slot.wetAddress;
+        if (shape.flags & WetWrite) {
+            const auto select = shape.wetAddress;
             if (select >= 0x18 && select <= 0x1b) {
                 wetOutputs[select - 0x18] = wetLatches[slave];
             } else if (select == 0x1e) {
@@ -294,20 +517,75 @@ struct Board {
             } else {
                 return WetWriteAddress;
             }
-        } else if (slot.flags & Capture) {
+        } else if (shape.flags & Capture) {
             wetLatches[slave] = dab;
         }
 
         unit.pendingDab = dab;
         return 0;
     }
+
+    template<bool TrackUnknown = false, bool WithCoefficientRamps = false>
+    std::uint32_t runSlot(Slot& slot, const std::uint32_t* input, std::uint32_t xregIn = 0, unsigned index = 0) {
+        return runSlotCode<TrackUnknown, WithCoefficientRamps, 0>(slot, input, xregIn, index);
+    }
+
+#ifdef LEX480_HSP_AOT
+    template<std::uint32_t First, std::uint32_t Second>
+    static unsigned compiledClock(Board& board, std::array<Slot, 2>& pair, const std::uint32_t* input,
+                                  std::uint32_t xregIn) {
+        if (const auto reason = board.runSlotCode<true, false, First>(pair[0], input, xregIn))
+            return reason | ((First & 1) << 16);
+        if (const auto reason = board.runSlotCode<true, false, Second>(pair[1], input, xregIn))
+            return reason | ((Second & 1) << 16);
+        return 0;
+    }
+
+    template<std::uint32_t Form, std::size_t Index>
+    [[gnu::always_inline]] static bool compiledFrameSlot(Board& board, const std::uint32_t* input,
+                                                        unsigned frame, HspRenderError* error) {
+        if (const auto reason = board.runSlotCode<false, false, Form>(board.slots[Index], input)) {
+            *error = {frame, Index / 2, Form & 1, reason};
+            return false;
+        }
+        return true;
+    }
+
+    template<std::uint32_t... Forms>
+    static bool compiledFrame(Board& board, const std::uint32_t* input, unsigned frame, HspRenderError* error) {
+        return [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+            return (compiledFrameSlot<Forms, Indices>(board, input, frame, error) && ...);
+        }(std::index_sequence_for<decltype(Forms)...>{});
+    }
+#endif
 };
+
+#ifdef LEX480_HSP_AOT
+#include "hsp_kernels.inc"
+#endif
 
 } // namespace
 
 struct Lex480Hsp : Board {};
 
 extern "C" {
+
+#ifdef LEX480_HSP_AOT_COLLECT
+const CollectedClock* lex480_hsp_collected_clocks(unsigned* count) noexcept {
+    *count = collectedClocks.size();
+    return collectedClocks.data();
+}
+
+const std::uint32_t* lex480_hsp_collected_frames(unsigned* count) noexcept {
+    *count = collectedFrameCount;
+    return collectedFrames[0].data();
+}
+
+void lex480_hsp_reset_collection() noexcept {
+    collectedClocks = {};
+    collectedFrameCount = 0;
+}
+#endif
 
 Lex480Hsp* lex480_hsp_create() {
     return new (std::nothrow) Lex480Hsp;
@@ -335,7 +613,36 @@ void lex480_hsp_discard_sweep_input(Lex480Hsp* board, unsigned slave) noexcept {
 }
 #endif
 
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+void lex480_hsp_expect_delay_address(Lex480Hsp* board, unsigned slave, unsigned offsetWord, std::uint16_t wcsAddress,
+                               bool smooth) noexcept {
+    if (slave >= board->delayRamps.size() || offsetWord >= words) return;
+    // The delay address comes from the following WCS word in the MMU pipeline.
+    const auto index = (offsetWord + words - 1) % words;
+    auto& ramp = board->delayRamps[slave][index];
+    ramp.armed = smooth;
+    ramp.target = static_cast<std::uint16_t>(addressMask ^ wcsAddress);
+    board->updateDelayRampMask(slave, index);
+}
+#endif
+
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+void lex480_hsp_control_frame(Lex480Hsp* board, std::uint64_t frame, bool coefficients) noexcept {
+    board->coefficientFrame = frame;
+    board->watchCoefficients = coefficients;
+}
+#endif
+
 void lex480_hsp_clear_audio(Lex480Hsp* board) noexcept {
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    board->coefficientRamps = {};
+    board->watchCoefficients = false;
+    board->activeCoefficientRamps = 0;
+#endif
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    board->delayRamps = {};
+    board->delayRampMask = {};
+#endif
     for (auto& bank : board->clearedPages) bank.set();
     for (auto& alu : board->aru) {
         // A multiply can span the last and first slots of a sample. Keep
@@ -426,9 +733,28 @@ bool lex480_hsp_render(Lex480Hsp* board, const std::uint32_t* input, std::int32_
             *error = {frame, 0, 0, InputCodeRange};
             return false;
         }
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+        const bool smooth = board->watchCoefficients || board->activeCoefficientRamps != 0;
+#endif
+#ifdef LEX480_HSP_AOT
+        if (board->frameKernel
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            && !smooth
+#endif
+        ) {
+            if (!board->frameKernel(*board, input, frame, error)) return false;
+        } else
+#endif
         for (std::size_t index = 0; index < board->slots.size(); ++index) {
-            const auto& slot = board->slots[index];
-            if (const auto reason = board->runSlot(slot, input)) {
+            auto& slot = board->slots[index];
+            const auto word = static_cast<unsigned>(index / 2);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            const auto reason = smooth ? board->runSlot<false, true>(slot, input, 0, word)
+                                       : board->runSlot(slot, input, 0, word);
+#else
+            const auto reason = board->runSlot(slot, input, 0, word);
+#endif
+            if (reason) {
                 *error = {frame, static_cast<std::uint32_t>(index / 2), slot.slave, reason};
                 return false;
             }
@@ -466,6 +792,12 @@ void lex480_hsp_probe_page_edges(Lex480Hsp* board, unsigned mask) { board->pageE
 [[gnu::noinline]] static bool decodeFeedbackWord(Lex480Hsp* board, const std::uint64_t* fetched, unsigned index,
                                FeedbackWord& word, std::int32_t* captured, HspDecodeError* decodeError) {
     auto& slots = word.slots;
+#if defined(LEX480_SMOOTH_DELAY_ADDRESSES) && defined(LEX480_HALL_PAGE_SEAM)
+    const auto smoothing = board->delayRampMask[index];
+    std::array<Slot, 2> prior;
+    const bool havePrior = smoothing && board->paired[index].outputSerials[0] != 0;
+    if (havePrior) prior = slots;
+#endif
     word.captures = 0;
     for (unsigned slave = 0; slave < 2; ++slave) {
 #ifdef LEX480_HALL_PAGE_SEAM
@@ -523,6 +855,9 @@ void lex480_hsp_probe_page_edges(Lex480Hsp* board, unsigned mask) { board->pageE
         }
         std::swap(slots[0], slots[1]);
     }
+#if defined(LEX480_SMOOTH_DELAY_ADDRESSES) && defined(LEX480_HALL_PAGE_SEAM)
+    if (smoothing) board->selectSmoothedDelayRead(slots, havePrior ? &prior : nullptr, index, smoothing);
+#endif
     return true;
 }
 
@@ -555,6 +890,11 @@ bool lex480_hsp_feedback_word(Lex480Hsp* board, const std::uint64_t* fetched, un
                               board->decodeCache[1].slots[index].outputSerial};
         pair.edges = board->pageEdges;
         pair.fetched = sources;
+#ifdef LEX480_HSP_AOT
+        // This kernel is valid only for the decoded pair in this cache entry.
+        // An address ramp changes its memory form and therefore uses the interpreter.
+        board->clockKernels[index] = Board::findClockKernel(clockForm(word.slots));
+#endif
     }
     board->decoderSerials = pair.outputSerials;
     board->priorSlot = index;
@@ -562,12 +902,36 @@ bool lex480_hsp_feedback_word(Lex480Hsp* board, const std::uint64_t* fetched, un
     FeedbackWord word;
     if (!decodeFeedbackWord(board, fetched, index, word, captured, decodeError)) return false;
 #endif
+#ifdef LEX480_HSP_AOT_COLLECT
+    collectClock(word.slots);
+#endif
     if (!board->installed) {
         for (const auto& slot : word.slots) board->aru[slot.slave].hasFirst = slot.operation == Operation::Last;
         board->installed = true;
     }
-    for (const auto& slot : word.slots) {
-        if (const auto reason = board->runSlot<true>(slot, input, xregIn)) {
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    const bool smooth = board->watchCoefficients || board->activeCoefficientRamps != 0;
+#endif
+#if defined(LEX480_HSP_AOT) && defined(LEX480_HALL_PAGE_SEAM)
+    if (const auto kernel = board->clockKernels[index]; kernel
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+        && !smooth
+#endif
+    ) {
+        if (const auto reason = kernel(*board, word.slots, input, xregIn)) {
+            *renderError = {0, index, reason >> 16, reason & 0xffff};
+            return false;
+        }
+    } else
+#endif
+    for (auto& slot : word.slots) {
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+        const auto reason = smooth ? board->runSlot<true, true>(slot, input, xregIn, index)
+                                   : board->runSlot<true>(slot, input, xregIn, index);
+#else
+        const auto reason = board->runSlot<true>(slot, input, xregIn, index);
+#endif
+        if (reason) {
             *renderError = {0, index, slot.slave, reason};
             return false;
         }

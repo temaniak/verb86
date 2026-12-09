@@ -1,4 +1,5 @@
 #include "pcode_cpu.hpp"
+#include "portable_bytes.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -10,7 +11,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#ifdef _WIN32
+#include <juce_core/juce_core.h>
+#else
 #include <zlib.h>
+#endif
 #endif
 
 namespace lex480 {
@@ -46,17 +51,17 @@ std::uint64_t unpack(const std::uint8_t* p, unsigned width) {
     if (width == 2) {
         std::uint16_t x;
         std::memcpy(&x, p, sizeof(x));
-        return LE ? x : __builtin_bswap16(x);
+        return LE ? x : lex480::byteSwap(x);
     }
     if (width == 4) {
         std::uint32_t x;
         std::memcpy(&x, p, sizeof(x));
-        return LE ? x : __builtin_bswap32(x);
+        return LE ? x : lex480::byteSwap(x);
     }
     if (width == 8) {
         std::uint64_t x;
         std::memcpy(&x, p, sizeof(x));
-        return LE ? x : __builtin_bswap64(x);
+        return LE ? x : lex480::byteSwap(x);
     }
     std::uint64_t result = 0;
     for (unsigned i = 0; i < width; ++i)
@@ -70,14 +75,14 @@ void pack(std::uint8_t* p, unsigned width, std::uint64_t value) {
         *p = static_cast<std::uint8_t>(value);
     } else if (width == 2) {
         auto x = static_cast<std::uint16_t>(value);
-        if constexpr (!LE) x = __builtin_bswap16(x);
+        if constexpr (!LE) x = lex480::byteSwap(x);
         std::memcpy(p, &x, sizeof(x));
     } else if (width == 4) {
         auto x = static_cast<std::uint32_t>(value);
-        if constexpr (!LE) x = __builtin_bswap32(x);
+        if constexpr (!LE) x = lex480::byteSwap(x);
         std::memcpy(p, &x, sizeof(x));
     } else if (width == 8) {
-        auto x = LE ? value : __builtin_bswap64(value);
+        auto x = LE ? value : lex480::byteSwap(value);
         std::memcpy(p, &x, sizeof(x));
     } else {
         for (unsigned i = 0; i < width; ++i)
@@ -181,11 +186,21 @@ PreparedFile::PreparedFile(const std::filesystem::path& path, std::uint32_t mark
 #ifdef LEX480_EXTERNAL_ROM
     if (!input) {
         const auto gzipPath = path.string() + ".gz";
+#ifdef _WIN32
+        auto source = juce::File(juce::String(path.wstring().c_str()) + ".gz").createInputStream();
+        if (!source) throw std::runtime_error("Missing prepared file " + gzipPath);
+        juce::GZIPDecompressorInputStream zip(source.get(), false, juce::GZIPDecompressorInputStream::gzipFormat);
+#else
         const std::unique_ptr<gzFile_s, decltype(&gzclose)> zip(gzopen(gzipPath.c_str(), "rb"), gzclose);
         if (!zip) throw std::runtime_error("Missing prepared file " + gzipPath);
+#endif
         std::array<std::uint8_t, 64 * 1024> chunk;
         for (;;) {
+#ifdef _WIN32
+            const auto count = zip.read(chunk.data(), static_cast<int>(chunk.size()));
+#else
             const auto count = gzread(zip.get(), chunk.data(), static_cast<unsigned>(chunk.size()));
+#endif
             if (count < 0 || data.size() + static_cast<std::size_t>(count) > maxPreparedSize)
                 throw std::runtime_error("Invalid compressed prepared file " + gzipPath);
             if (!count) break;
@@ -488,6 +503,65 @@ void PcodeCpu::bindZ80ImmediateWord(std::uint32_t address) {
     codeAt[address] = index;
 }
 
+void PcodeCpu::addZ80Call(std::uint16_t address, std::uint16_t target) {
+    if (!little || address >= memory.size() - 2) throw std::runtime_error("Invalid Z80 CALL address");
+    const auto signature = 0xcdu | (std::uint64_t{target} << 8);
+    for (auto index = codeAt[address]; index != noCode; index = code[index].nextVersion)
+        if (code[index].length == 3 && code[index].signature == signature) return;
+
+    // A program overlay can replace a boot CALL operand. The runtime
+    // dictionary may contain only the later variant.
+    Instruction instruction{};
+    instruction.bytes[0] = 0xcd;
+    instruction.bytes[1] = static_cast<std::uint8_t>(target);
+    instruction.bytes[2] = static_cast<std::uint8_t>(target >> 8);
+    instruction.opBegin = static_cast<std::uint32_t>(operations.size());
+    instruction.nextVersion = codeAt[address];
+    instruction.opCount = 3;
+    instruction.length = 3;
+    instruction.signature = signature;
+    instruction.signatureMask = 0xffffffu;
+    codeAt[address] = static_cast<std::uint32_t>(code.size());
+    code.push_back(instruction);
+    const Operand stack{.local = registers.data() + names[sp].offset, .space = Space::Local, .width = 2};
+    const Operand two{.offset = 2, .space = Space::Constant, .width = 2};
+    const Operand space{.offset = memorySpace, .space = Space::Constant, .width = 4};
+    const Operand resume{.offset = static_cast<std::uint16_t>(address + 3), .space = Space::Constant, .width = 2};
+    const Operand destination{.offset = target, .space = Space::Memory, .width = 2};
+    operations.push_back({stack, stack, two, {}, Subtract, 0, 0});
+    operations.push_back({{}, space, stack, resume, Store, 0, 0});
+    operations.push_back({{}, destination, {}, {}, Call, 0, 0});
+}
+
+void PcodeCpu::addZ80BootWord(std::uint16_t address, std::uint8_t opcode, std::uint16_t target) {
+    if (!little || address >= memory.size() - 2 || (opcode != 0x32 && opcode != 0xc3))
+        throw std::runtime_error("Invalid Z80 startup instruction");
+    const auto signature = opcode | (std::uint64_t{target} << 8);
+    for (auto index = codeAt[address]; index != noCode; index = code[index].nextVersion)
+        if (code[index].length == 3 && code[index].signature == signature) return;
+
+    Instruction instruction{};
+    instruction.bytes[0] = opcode;
+    instruction.bytes[1] = static_cast<std::uint8_t>(target);
+    instruction.bytes[2] = static_cast<std::uint8_t>(target >> 8);
+    instruction.opBegin = static_cast<std::uint32_t>(operations.size());
+    instruction.nextVersion = codeAt[address];
+    instruction.opCount = 1;
+    instruction.length = 3;
+    instruction.signature = signature;
+    instruction.signatureMask = 0xffffffu;
+    codeAt[address] = static_cast<std::uint32_t>(code.size());
+    code.push_back(instruction);
+    if (opcode == 0x32) {
+        const Operand accumulator{.local = registers.data() + z80FlagsOffset + 1, .space = Space::Local, .width = 1};
+        const Operand destination{.offset = target, .space = Space::Memory, .width = 1};
+        operations.push_back({destination, accumulator, {}, {}, Copy, 0, 0});
+    } else {
+        const Operand destination{.offset = target, .space = Space::Memory, .width = 4};
+        operations.push_back({{}, destination, {}, {}, Branch, 0, 0});
+    }
+}
+
 void PcodeCpu::fail(const char* reason, std::uint32_t detail) const noexcept {
     fault.set(label.c_str(), reason, counter, detail);
 }
@@ -591,6 +665,17 @@ void PcodeCpu::jump(std::uint32_t address) {
     else pack<false>(registers.data() + counterRegister, counterSize, counter);
 }
 
+void PcodeCpu::resetZ80(std::span<const std::uint8_t> firmware) {
+    std::fill(memory.begin(), memory.end(), 0);
+    std::fill(registers.begin(), registers.end(), 0);
+    std::fill(unique.begin(), unique.end(), 0);
+    putBytes(0, firmware);
+    clearWrites();
+    instructions = specializedInstructions = 0;
+    interruptibleAt = INT64_MAX;
+    jump(0);
+}
+
 void PcodeCpu::im1() {
     const auto nextSp = (reg(sp) - 2) & 0xffff;
     setReg(sp, nextSp);
@@ -604,7 +689,9 @@ void PcodeCpu::noteWrite(std::uint32_t address, unsigned size, std::uint64_t val
         watch == Watch::Peak ? (address == 0 || address == peakA || address == peakB) :
         watch == Watch::PitchAperture ? (address == 0xc0015 ||
             (counter >= 0x6cfc0 && counter < 0x6d376 && (address & 0xfa000) == 0x48000)) :
-        watch == Watch::EqAperture && (address & 0xfa000) == 0x48000;
+        watch == Watch::SlaveAperture ? (address & 0xfa000) == 0x48000 :
+        watch == Watch::PrimeAperture && counter >= 0x92904 && counter < 0x92d32 &&
+            (address & 0xfa000) == 0x48000;
     if (!captured) return;
     if (writeCount == writes.size()) {
         fail("too many watched writes per instruction");

@@ -1,6 +1,7 @@
 // Random Hall task A. Only the exact ROM services reached
 // by 0x72106 are adapted here. Controller RAM and the Z80 and HSP are shared.
 Controller::HostContext Controller::readHostContext() const {
+    const auto& host = *legacyHost;
     HostContext context;
     context.pc = host.pc();
     const auto count = host.registerNames().size();
@@ -10,6 +11,7 @@ Controller::HostContext Controller::readHostContext() const {
 }
 
 void Controller::restoreHostContext(const HostContext& context) {
+    auto& host = *legacyHost;
     host.jump(context.pc);
     const auto count = host.registerNames().size();
     for (unsigned index = 0; index < count; ++index)
@@ -23,14 +25,17 @@ bool Controller::freezeRunnable() const {
 }
 
 int Controller::activeMailbox() const {
+    if (nativeFreeze.slave >= 0) return nativeFreeze.slave;
     return freeze.slave >= 0 ? freeze.slave : waitingSlave;
 }
 
 bool Controller::pendingHost() const {
-    return editing || queuedEdits || freeze.slave >= 0 || freezeRunnable();
+    return editing || queuedEdits || freeze.slave >= 0 || freezeRunnable() ||
+           nativeFreeze.slave >= 0 || nativeFreezeRunnable();
 }
 
 void Controller::runFreeze() {
+    auto& host = *legacyHost;
     const auto foreground = readHostContext();
     restoreHostContext(freeze.context);
     inFreeze = true;
@@ -79,6 +84,7 @@ void Controller::runFreeze() {
 }
 
 bool Controller::freezeServices() {
+    auto& host = *legacyHost;
     switch (host.pc()) {
     case 0x98544: {
         if (host.value(0xbe70, 2) != 0x67) return false;
@@ -143,6 +149,7 @@ bool Controller::freezeServices() {
         if (host.step() && pc != 0x72cc2) {
             const auto value = host.value(address + offset, 1);
             slaves[id].cpu.put(offset, value, 1);
+            emit(cursor, id, HostRam, pc, offset, value, 1);
         }
         return true;
     }

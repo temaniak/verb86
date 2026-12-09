@@ -24,7 +24,14 @@ extern "C" {
 Lex480Hsp* lex480_hsp_create();
 void lex480_hsp_destroy(Lex480Hsp*);
 void lex480_hsp_hold_wide_operand(Lex480Hsp*) noexcept;
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+void lex480_hsp_control_frame(Lex480Hsp*, std::uint64_t frame, bool coefficients) noexcept;
+#endif
 void lex480_hsp_clear_audio(Lex480Hsp*) noexcept;
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+void lex480_hsp_expect_delay_address(Lex480Hsp*, unsigned slave, unsigned offsetWord, std::uint16_t wcsAddress,
+                               bool smooth) noexcept;
+#endif
 #ifdef LEX480_HALL_SIZE_CONTROL
 void lex480_hsp_discard_sweep_input(Lex480Hsp*, unsigned slave) noexcept;
 #endif

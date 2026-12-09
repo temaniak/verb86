@@ -84,7 +84,9 @@ def fixed_layout(path, algorithm):
     # A formatter that reads a second fader needs its own live mapping.
     dependencies = (path / "display-dependencies.txt").read_text().strip()
     expected = {0x0b: "1 {0}\n2 {0, 1}", 0x0f: "0 {1}\n1 {0}", 0x82: "0 {1}\n1 {0}"}.get(algorithm, "")
-    if dependencies != expected:
+    # The parametric EQ formatter uses the captured frequency, Q and gain
+    # fields together with the live band words and stereo link.
+    if algorithm not in (0x32, 0x70) and dependencies != expected:
         raise ValueError(f"Algorithm {algorithm:#04x} needs context-dependent LARC displays: {dependencies}")
     rows = {}
     with (path / f"layout-{algorithm}.tsv").open() as stream:
@@ -163,8 +165,33 @@ def verify_doppler_readouts(path, ids, positions):
               for i, name in enumerate(("Speed", "Time", "Distance")))]
 
 
-def mastering_level_readouts(path, rows):
-    coarse, fine = (int(rows[i]["positions"]) for i in (0, 1))
+def parametric_eq_fields(directory):
+    def fields(name):
+        captures = [(directory / f"fields-{slot}" / f"{name}.tsv").read_bytes() for slot in ("9.7", "9.9")]
+        if captures[0] != captures[1]:
+            raise ValueError(f"Parametric EQ {name} fields differ between the two ROM captures")
+        return list(csv.DictReader(captures[0].decode().splitlines(), delimiter="\t"))
+
+    frequencies = {(int(r["band"]), int(r["word"]), int(r["fine"])): r["field"] for r in fields("frequency")}
+    quality = {(int(r["band"]), int(r["word"])): r["field"] for r in fields("q")}
+    gain = {(int(r["q"]), int(r["word"])): r["field"] for r in fields("gain")}
+
+    def table(name, rows, width):
+        if any(len(row) != width for row in rows):
+            raise ValueError(f"Unexpected Parametric EQ field length for {name}")
+        return [f"constexpr char {name}[][{width+1}] = {{", *(f"    {json.dumps(row)}," for row in rows), "};"]
+
+    return [
+        *table("eqFrequencyFields", ["".join(frequencies[0, f, fine] for fine in range(16))
+                                     for f in range(52)], 64),
+        *table("eqQFields", ["".join(quality[b, i] for i in range(17 if b == 0 else 15)).ljust(51)
+                             for b in (0, 1)], 51),
+        *table("eqGainFields", ["".join(gain[q, g] for g in range(49)) for q in (0, 15, 16)], 245),
+    ]
+
+
+def mastering_level_readouts(path, rows, first):
+    coarse, fine = (int(rows[i]["positions"]) for i in (first, first + 1))
     expected_pairs = {(c, f) for c in range(coarse) for f in range(fine)}
     labels = [""] * (coarse + fine - 1)
     with (path / "mastering-level.tsv").open() as stream:
@@ -180,7 +207,8 @@ def mastering_level_readouts(path, rows):
     return labels
 
 
-def generate(directory, output, *, diagnostic_size=False, size_map=None, reverb_maps=None, other_maps=None):
+def generate(directory, output, *, diagnostic_size=False, size_map=None, reverb_maps=None, other_maps=None,
+             eq_fields=None):
     values = [scales(directory, alg) for alg in (2, 3)]
     layout = {}
     for board, algorithm in enumerate((2, 3)):
@@ -352,9 +380,17 @@ def generate(directory, output, *, diagnostic_size=False, size_map=None, reverb_
     # the ROM page order preserves the IDs across later catalogue additions.
     mastering = {}
     mastering_levels = None
+    parametric = {}
+    special_base = None
     for alg, path in (other_maps or {}).items():
         if alg in (2, 3, 6, *EXTENDED):
             raise ValueError(f"Algorithm {alg:#04x} already has published controls")
+        is_eq = alg in (0x32, 0x70)
+        if is_eq and special_base is None:
+            special_base = len(items)
+            # Reserve the published Kill Dry, LARC Action and Global Dry/Wet IDs
+            # before assigning IDs to the newly exposed effect controls.
+            items.extend(["    {}"] * 3)
         rows = fixed_layout(path, alg)
         text = scales(path, alg)
         if not rows or rows.keys() != text.keys():
@@ -370,7 +406,8 @@ def generate(directory, output, *, diagnostic_size=False, size_map=None, reverb_
             id_ = len(items)
             suffix = f", {factory}, {json.dumps(display)}" if factory >= len(entries) else ""
             dependent = (alg == 0x12 and index in range(6, 12) or alg == 0x0b and index in (1, 2)
-                         or alg in (0x0f, 0x82) and index in (0, 1))
+                         or alg in (0x0f, 0x82) and index in (0, 1)
+                         or is_eq and index not in (14, 17))
             table = "{}" if dependent else strings(entries, f"labels{id_}")
             items.append(f"    {{{json.dumps(name)}, 0, {index}, {len(entries)-1}, {factory}, "
                          f"kAudioUnitParameterUnit_Generic, Scale::Index, {table}, {alg}{suffix}}}")
@@ -380,12 +417,15 @@ def generate(directory, output, *, diagnostic_size=False, size_map=None, reverb_
             lines.extend(pitch_readouts(path, extended_ids, strings))
         if alg == 0x0b:
             lines.extend(verify_doppler_readouts(path, extended_ids, {i: len(entries) for i, entries in text.items()}))
-        if alg in (0x0f, 0x82):
-            labels = mastering_level_readouts(path, rows)
+        if is_eq:
+            parametric[alg] = [f"{extended_ids[alg, i]}" if i in rows else "invalid" for i in range(18)]
+        if alg in (0x0f, 0x82) or is_eq:
+            first = 12 if is_eq else 0
+            labels = mastering_level_readouts(path, rows, first)
             if mastering_levels is not None and labels != mastering_levels:
                 raise ValueError("The Mastering algorithms use different level scales")
             mastering_levels = labels
-            mastering[alg] = [extended_ids[alg, i] for i in (0, 1)]
+            mastering[alg] = [extended_ids[alg, i] for i in (first, first + 1)]
     if mastering:
         lines.append("#define LEX480_MASTERING_LEVELS 1")
         level_table = strings(mastering_levels, "masteringLevelCaptions")
@@ -393,8 +433,13 @@ def generate(directory, output, *, diagnostic_size=False, size_map=None, reverb_
             lines.append(f"constexpr auto& masteringLevelCaptions = {level_table};")
         values = ", ".join(f"{{{alg}, {coarse}, {fine}}}" for alg, (coarse, fine) in mastering.items())
         lines.append(f"constexpr MasteringLevel masteringLevelIDs[] = {{{values}}};")
+    if parametric:
+        lines.extend(["#define LEX480_PARAMETRIC_EQ 1", f"constexpr unsigned eqSpecialBase = {special_base};"])
+        lines.extend(parametric_eq_fields(eq_fields))
+        values = ", ".join(f"{{{alg}, {{{', '.join(ids)}}}}}" for alg, ids in parametric.items())
+        lines.append(f"constexpr ParametricEqParameters parametricEqIDs[] = {{{values}}};")
     lines.append(f"constexpr std::array<Control, {len(items)}> controls{{{{\n" + ",\n".join(items) + "\n}};")
-    lines.append("constexpr std::array<AudioUnitParameterID, controls.size()> parameters{" +
+    lines.append(f"constexpr std::array<AudioUnitParameterID, {len(order)}> parameters{{" +
                  ", ".join(map(str, order)) + "};")
     # The audio unit and its Cocoa view include the same tables.
     output.write_text("\n".join("inline " + line if line.startswith("constexpr ") else line for line in lines) + "\n")
