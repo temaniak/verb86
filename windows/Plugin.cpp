@@ -1,5 +1,6 @@
 #include "factory_session.hpp"
 #include "larc_editor.hpp"
+#include "vst_host_sample_rate.hpp"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <filesystem>
 
@@ -86,7 +87,12 @@ public:
     }
     void prepareToPlay(double rate, int) override {
         releaseResources();
-        if (rate != 48000.0) return;
+        if (!lex480::vst_rate::HostSampleRate::supports(rate)) return;
+        nativeRate = rate == 48000.0;
+        rateOutput.prepare(rate);
+        rateAux.prepare(rate);
+        rateGain.prepare(rate);
+        dryHistory.fill({}); dryWrite = 0;
         const auto module = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
         const auto resources = module.getParentDirectory().getParentDirectory().getChildFile("Resources");
         try {
@@ -98,7 +104,7 @@ public:
             for (unsigned m = 0; m < unit.boards.size(); ++m) unit.resetApplied(m);
             unit.active = unit.routing.load().mode == lex480::Configuration::Legacy
                         ? static_cast<unsigned>(unit.legacySelection.load()) : 0;
-            setLatencySamples(static_cast<int>(lex480::latency(unit.routing.load().mode)));
+            setLatencySamples(static_cast<int>(rateOutput.latency(lex480::latency(unit.routing.load().mode))));
             triggerAsyncUpdate();
         } catch (const std::exception&) {
             releaseResources();
@@ -114,7 +120,10 @@ public:
         for (auto& display : unit.pitchDisplay) display.store(0);
         for (auto& request : unit.larcActionRequest) request.store(0);
     }
-    void reset() override { unit.clearAudio(); }
+    void reset() override {
+        unit.clearAudio(); rateOutput.reset(); rateAux.reset(); rateGain.reset();
+        dryHistory.fill({}); dryWrite = 0;
+    }
 
     void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override {
         if (!unit.bank.started()) { audio.clear(); return; }
@@ -126,14 +135,55 @@ public:
         auto* auxL = hasAux ? aux.getWritePointer(0) : nullptr;
         auto* auxR = hasAux ? aux.getWritePointer(1) : nullptr;
         const auto route = unit.routing.load();
+        if (nativeRate) {
+            processEngine(left, right, auxL, auxR, audio.getNumSamples(), route);
+            return;
+        }
+        // Keep conversion clocks in sync for Main and Aux, even if Aux is disabled.
+        const auto delay = lex480::latency(route.mode);
+        const auto compensation = rateOutput.latency(delay);
         const bool killDry = unit.dryKilled();
-        for (int begin = 0; begin < audio.getNumSamples(); begin += fw::maxFrames) {
-            const unsigned count = std::min<int>(audio.getNumSamples() - begin, fw::maxFrames);
+        for (unsigned offset = 0, frames = static_cast<unsigned>(audio.getNumSamples()); offset < frames;) {
+            const auto count = std::min(frames - offset, rateOutput.chunkSize());
+            auto* el = bridge[0].data(); auto* er = bridge[1].data();
+            auto* al = bridge[2].data(); auto* ar = bridge[3].data();
+            const auto engineFrames = rateOutput.convertInput({left, right, 1}, offset, count, {el, er, 1});
+            processEngine(el, er, hasAux ? al : nullptr, hasAux ? ar : nullptr, engineFrames, route, wetGain.data());
+            for (unsigned i = 0; i < count; ++i) {
+                dryHistory[dryWrite] = {left[offset+i], right[offset+i]};
+                delayedHostDry[i] = dryHistory[(dryWrite + dryHistory.size() - compensation) % dryHistory.size()];
+                dryWrite = (dryWrite + 1) % dryHistory.size();
+            }
+            if (!hasAux) { std::fill_n(al, engineFrames, 0.0f); std::fill_n(ar, engineFrames, 0.0f); }
+            rateOutput.convertOutput({el, er, 1}, {left, right, 1}, offset, count, delay);
+            rateAux.convertOutput({al, ar, 1}, hasAux ? lex480::vst_rate::StereoOutput{auxL + offset, auxR + offset, 1}
+                                                    : lex480::vst_rate::StereoOutput{discardL.data(), discardR.data(), 1},
+                                  0, count, delay);
+            rateGain.convertOutput({wetGain.data(), wetGain.data(), 1}, {hostWetGain.data(), hostWetGain.data(), 1},
+                                   0, count, delay);
+            if (!killDry) for (unsigned i = 0; i < count; ++i) {
+                auto gain = std::clamp(1.0f - hostWetGain[i], 0.0f, 1.0f);
+                if (gain < 2.0e-6f) gain = 0.0f;
+                if (gain > 1.0f - 2.0e-6f) gain = 1.0f;
+                const auto l = gain * delayedHostDry[i][0], r = gain * delayedHostDry[i][1];
+                left[offset+i] += l; right[offset+i] += r;
+                if (hasAux) { auxL[offset+i] += l; auxR[offset+i] += r; }
+            }
+            offset += count;
+        }
+    }
+
+    void processEngine(float* left, float* right, float* auxL, float* auxR, int frames, lex480::Routing route, float* wetEnvelope = nullptr) {
+        const bool hasAux = auxL != nullptr;
+        const bool killDry = unit.dryKilled();
+        for (int begin = 0; begin < frames; begin += fw::maxFrames) {
+            const unsigned count = std::min<int>(frames - begin, fw::maxFrames);
             fw::adoptPrograms(unit);
             if (!unit.boards[0].engine || !unit.boards[1].engine) {
                 for (unsigned i = 0; i < count; ++i) {
                     auto saved = unit.delayedDry(left[begin+i], right[begin+i], route.mode);
-                    if (killDry) saved = {};
+                    if (killDry || wetEnvelope) saved = {};
+                    if (wetEnvelope) wetEnvelope[begin+i] = 0.0f;
                     left[begin+i] = saved[0]; right[begin+i] = saved[1];
                     if (hasAux) { auxL[begin+i] = saved[0]; auxR[begin+i] = saved[1]; }
                 }
@@ -144,11 +194,17 @@ public:
                 unit.pcmIn[2*i+1] = fw::pcm(right[begin+i]);
             }
             if (!fw::renderAudio(unit, count, route.mode)) {
-                audio.clear(begin, audio.getNumSamples() - begin);
+                std::fill(left + begin, left + frames, 0.0f);
+                std::fill(right + begin, right + frames, 0.0f);
+                if (hasAux) {
+                    std::fill(auxL + begin, auxL + frames, 0.0f);
+                    std::fill(auxR + begin, auxR + frames, 0.0f);
+                }
                 return;
             }
             for (unsigned i = 0; i < count; ++i) {
-                const auto mixed = fw::mixOutput(unit, route, hasAux, killDry, i, left[begin+i], right[begin+i]);
+                const auto mixed = fw::mixOutput(unit, route, hasAux, killDry || wetEnvelope, i, left[begin+i], right[begin+i]);
+                if (wetEnvelope) wetEnvelope[begin+i] = unit.outputMix.gain;
                 left[begin+i] = mixed.main[0];
                 right[begin+i] = mixed.main[1];
                 if (hasAux) { auxL[begin+i] = mixed.aux[0]; auxR[begin+i] = mixed.aux[1]; }
@@ -196,13 +252,21 @@ public:
 private:
     friend class Parameter;
     Playback unit;
+    bool nativeRate = true;
+    lex480::vst_rate::HostSampleRate rateOutput, rateAux, rateGain;
+    std::array<lex480::vst_rate::StereoFrame, 2048> dryHistory{};
+    std::array<lex480::vst_rate::StereoFrame, fw::maxFrames> delayedHostDry{};
+    std::array<float, fw::maxFrames> wetGain{}, hostWetGain{};
+    std::size_t dryWrite = 0;
+    std::array<std::array<float, fw::maxFrames>, 4> bridge{};
+    std::array<float, fw::maxFrames> discardL{}, discardR{};
 
     bool select(unsigned i, bool controlThread, bool factoryReset) {
         return unit.selectProgram(i, controlThread, factoryReset,
                                 [this] { triggerAsyncUpdate(); });
     }
     void handleAsyncUpdate() override {
-        setLatencySamples(static_cast<int>(lex480::latency(unit.routing.load().mode)));
+        setLatencySamples(static_cast<int>(rateOutput.latency(lex480::latency(unit.routing.load().mode))));
         for (auto id : larc::parameters) {
             if (!unit.hasFader(id)) continue;
             auto* p = getParameters()[static_cast<int>(id)];

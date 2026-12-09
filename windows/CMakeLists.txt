@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Verb86 VERSION 1.13.0 LANGUAGES C CXX)
+project(Verb86 VERSION 1.14.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -42,7 +42,10 @@ target_compile_definitions(Lex480Probe PRIVATE LEX480_PORTABLE_FACTORY LEX480_FA
     LEX480_HALL_SIZE_CONTROL LEX480_EXTERNAL_ROM LEX480_EXTENDED_REVERBS)
 add_custom_command(TARGET Lex480Probe_VST3 POST_BUILD
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../tools/package_verb86_resources.py"
-            "${LEX480_RESOURCES}" "$<TARGET_FILE_DIR:Lex480Probe_VST3>/../Resources" VERBATIM)
+            "${LEX480_RESOURCES}" "$<TARGET_FILE_DIR:Lex480Probe_VST3>/../Resources"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/../native/Departure-Mono-OFL.txt"
+            "$<TARGET_FILE_DIR:Lex480Probe_VST3>/../Resources/Departure-Mono-OFL.txt" VERBATIM)
 if(APPLE)
     add_custom_command(TARGET Lex480Probe_VST3 POST_BUILD
         COMMAND /usr/bin/codesign --force --sign - "$<TARGET_BUNDLE_DIR:Lex480Probe_VST3>" VERBATIM)

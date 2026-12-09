@@ -1,9 +1,11 @@
 #include "../native/machine_routing.hpp"
+#include "../native/vst_host_sample_rate.hpp"
 #include "../tools/verb86_session_fixture.hpp"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -12,7 +14,7 @@
 #include <vector>
 
 namespace {
-constexpr int rate = 48000;
+int rate = 48000;
 constexpr float scale = 131072.0f;
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -53,7 +55,8 @@ void recall(juce::AudioPluginInstance& p, int index, int block) {
 
 void smoke(juce::AudioPluginInstance& p) {
     // Keep the original short wet-tail and block-size checks usable on their own.
-    constexpr int frames = 96000;
+    const int frames = 2 * rate;
+    std::cout << "Host rate " << rate << " Hz\n";
     for (int index : {0, 1}) {
         std::vector<std::int32_t> silent, reference;
         for (auto [block, hit] : {std::pair{256, false}, {128, true}, {256, true}}) {
@@ -169,7 +172,8 @@ juce::MemoryBlock withRouting(const juce::MemoryBlock& original, lex480::Routing
 
 void dualMachines(juce::AudioPluginInstance& p) {
     using lex480::Configuration;
-    constexpr int block = 128, frames = 48000;
+    constexpr int block = 128;
+    const int frames = (rate / block) * block;
     using Signal = std::vector<float>;
     struct Output { Signal main, aux; };
     Signal input(2 * frames);
@@ -222,7 +226,9 @@ void dualMachines(juce::AudioPluginInstance& p) {
     setState(split);
     p.prepareToPlay(rate, block);
     require(p.getCurrentProgram() == 1, "Saved MACH B focus was lost");
-    require(p.getLatencySamples() == 1, "VST3 Stereo Split latency differs");
+    lex480::vst_rate::HostSampleRate bridge;
+    bridge.prepare(rate);
+    require(p.getLatencySamples() == static_cast<int>(bridge.latency(1)), "VST3 Stereo Split latency differs");
     juce::MemoryBlock saved;
     p.getStateInformation(saved);
     const auto splitOut = render(input);
@@ -231,7 +237,38 @@ void dualMachines(juce::AudioPluginInstance& p) {
     const auto cascade = withRouting(original, {Configuration::Cascade});
     setState(cascade);
     p.prepareToPlay(rate, block);
-    require(p.getLatencySamples() == 2, "VST3 Cascade latency differs");
+    require(p.getLatencySamples() == static_cast<int>(bridge.latency(2)), "VST3 Cascade latency differs");
+    if (rate != 48000) {
+        const auto onward = render(input);
+        const auto energy = [](const Signal& signal) {
+            double sum = 0;
+            for (float v : signal) { require(std::isfinite(v), "Invalid dual output"); sum += double(v) * v; }
+            return sum;
+        };
+        require(energy(onward.main) > 1e-10 && energy(onward.aux) > 1e-10 &&
+                onward.main != splitOut.main && onward.main != splitOut.aux, "Invalid converted cascade");
+        setState(saved);
+        p.prepareToPlay(rate, block);
+        const auto restored = render(input);
+        require(restored.main == splitOut.main && restored.aux == splitOut.aux, "Converted dual session changed recalled audio");
+        setState(cascade);
+        p.prepareToPlay(rate, block);
+        parameter(p, 247).setValueNotifyingHost(0.0f);
+        {
+            juce::AudioBuffer<float> silent(4, block);
+            juce::MidiBuffer midi;
+            for (int n = 0; n < 16; ++n) { silent.clear(); p.processBlock(silent, midi); }
+        }
+        const auto dryOnly = render(input);
+        auto expectedDry = input;
+        const auto offset = 2 * bridge.latency(2);
+        std::move_backward(expectedDry.begin(), expectedDry.end()-offset, expectedDry.end());
+        std::fill_n(expectedDry.begin(), offset, 0.0f);
+        require(dryOnly.main == expectedDry && dryOnly.aux == expectedDry, "Converted dry path is not sample-exact");
+        std::cout << "Dual VST3 " << rate << " Hz: Main/Aux, cascade, recalled output; latency "
+                  << bridge.latency(1) << "/" << bridge.latency(2) << " samples." << std::endl;
+        return;
+    }
     auto aligned = hall;
     std::move_backward(aligned.begin(), aligned.end()-2, aligned.end());
     aligned[0] = aligned[1] = 0;
@@ -378,6 +415,20 @@ void gui(juce::AudioPluginInstance& p) {
         require(p.hasEditor(), "Missing LARC editor");
         std::unique_ptr<juce::AudioProcessorEditor> view(p.createEditorAndMakeActive());
         require(view && view->getWidth() > 0 && view->getHeight() > 0, "Empty LARC editor");
+        if (std::getenv("VERB86_TEST_GUI_PEER")) {
+            view->setName("verb86 QA");
+            view->addToDesktop(juce::ComponentPeer::windowHasTitleBar
+                               | juce::ComponentPeer::windowIgnoresKeyPresses);
+            view->setTopLeftPosition(40, 100);
+            view->setVisible(true);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(250);
+            require(view->getPeer() != nullptr, "The VST3 editor did not open a window");
+            view->setSize(view->getWidth() + 40, view->getHeight() + 28);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(250);
+            if (index == 0) juce::MessageManager::getInstance()->runDispatchLoopUntil(3000);
+            view->setVisible(false);
+            view->removeFromDesktop();
+        }
         std::cout << "editor\t" << p.getProgramName(index) << '\t' << view->getWidth() << 'x' << view->getHeight() << '\n';
     }
     p.releaseResources();
@@ -387,6 +438,8 @@ void gui(juce::AudioPluginInstance& p) {
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI juce;
     try {
+        if (const char* requested = std::getenv("VERB86_TEST_RATE")) rate = std::stoi(requested);
+        require(rate == 44100 || rate == 48000 || rate == 88200 || rate == 96000, "Invalid test sample rate");
         require(argc >= 2, "Usage: Lex480Vst3Host bundle [--menu | --gui | --dual-machines | --state | --state-out index file | --state-in initial file expected | --reject-program reserved initial | --render index input output block actionFrame [editID normalized]]");
         juce::AudioPluginFormatManager manager;
         manager.addFormat(std::make_unique<juce::VST3PluginFormat>());

@@ -1,6 +1,7 @@
 // Both firmware programs are prepared in Initialize. Render advances only
 // the selected board. A program change discards the outgoing audio history.
 #include "controller_api.hpp"
+#include "au_host_sample_rate.hpp"
 #include "factory_playback.hpp"
 #ifdef LEX480_FACTORY_REVERBS
 #include "factory_session.hpp"
@@ -50,7 +51,8 @@ bool controlScheduler(const std::atomic<pthread_t>& rendering) noexcept {
            usesDefault;
 }
 #endif
-constexpr Float64 sampleRate = 48000;
+constexpr Float64 sampleRate = lex480::au_rate::engineRate;
+constexpr unsigned maxHostFrames = 16384;
 
 struct AudioBuffers {
     UInt32 count;
@@ -62,16 +64,16 @@ static_assert(std::atomic<unsigned>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 static_assert(std::atomic<AURenderCallbackStruct>::is_always_lock_free);
 
-AudioStreamBasicDescription format(bool planar = true) {
+AudioStreamBasicDescription format(bool planar = true, double rate = sampleRate) {
     const UInt32 flags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked |
         (planar ? kAudioFormatFlagIsNonInterleaved : 0u);
     const UInt32 stride = planar ? sizeof(float) : 2 * sizeof(float);
-    return {sampleRate, kAudioFormatLinearPCM, flags, stride, 1, stride, 2, 32, 0};
+    return {rate, kAudioFormatLinearPCM, flags, stride, 1, stride, 2, 32, 0};
 }
 
 bool validFormat(AudioStreamBasicDescription proposed) {
     const auto expected = format((proposed.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0);
-    return proposed.mSampleRate == expected.mSampleRate && proposed.mFormatID == expected.mFormatID &&
+    return lex480::au_rate::HostSampleRate::supports(proposed.mSampleRate) && proposed.mFormatID == expected.mFormatID &&
            proposed.mFormatFlags == expected.mFormatFlags && proposed.mBytesPerPacket == expected.mBytesPerPacket &&
            proposed.mFramesPerPacket == expected.mFramesPerPacket && proposed.mBytesPerFrame == expected.mBytesPerFrame &&
            proposed.mChannelsPerFrame == expected.mChannelsPerFrame && proposed.mBitsPerChannel == expected.mBitsPerChannel;
@@ -87,8 +89,11 @@ struct AUHost {
     AudioComponentDescription description{};
     AudioTimeStamp cachedTime{};
     UInt32 cachedFrames = 0;
-    std::array<float, 2 * maxFrames> inputSamples;
-    std::array<std::array<float, 2 * maxFrames>, 2> outputSamples, renderCache;
+    std::array<float, 2 * maxHostFrames> inputSamples;
+    std::array<std::array<float, 2 * maxHostFrames>, 2> outputSamples, renderCache;
+    std::array<std::array<float, 2 * maxFrames>, 4> bridge;
+    std::array<float, 2 * maxFrames> hostGain;
+    lex480::au_rate::HostSampleRate mainRate, auxRate, gainRate;
 #ifdef LEX480_FACTORY_REVERBS
     factory::Observers observers;
     AudioUnit owner = nullptr;
@@ -132,6 +137,9 @@ OSStatus uninitialize(void* instance) {
     }
     unit.clearAudio();
     unit.host.cachedFrames = 0;
+    unit.host.mainRate.reset();
+    unit.host.auxRate.reset();
+    unit.host.gainRate.reset();
 #ifdef LEX480_PITCH_FADERS
     for (auto& display : unit.pitchDisplay) display.store(0, std::memory_order_relaxed);
 #endif
@@ -154,7 +162,18 @@ OSStatus initialize(void* instance) {
 #else
     if (unit.boards[0].engine) return noErr;
 #endif
+    const auto hostRate = unit.host.output[0].mSampleRate;
+    if (unit.host.input.mSampleRate != hostRate ||
+        (unit.host.outputCount == 2 && unit.host.output[1].mSampleRate != hostRate))
+        return kAudioUnitErr_FormatNotSupported;
     try {
+        unit.host.mainRate.prepare(hostRate);
+        unit.host.auxRate.prepare(hostRate);
+        unit.host.gainRate.prepare(hostRate);
+#ifdef LEX480_FACTORY_REVERBS
+        const float initialDry = 1.0f - static_cast<float>(unit.wetMix.load(std::memory_order_relaxed)) / larc::fullWet;
+        unit.host.gainRate.primeOutput({initialDry, initialDry});
+#endif
         Dl_info image{};
         if (!dladdr(reinterpret_cast<const void*>(&initialize), &image) || !image.dli_fname)
             return kAudioUnitErr_FailedInitialization;
@@ -272,7 +291,7 @@ OSStatus propertyInfo(void* instance, AudioUnitPropertyID property, AudioUnitSco
         }
         break;
     case kAudioUnitProperty_SampleRate:
-        if (bus(scope) || global(scope)) bytes = sizeof(Float64);
+        if (bus(scope) || global(scope)) { bytes = sizeof(Float64); write = true; }
         break;
     case kAudioUnitProperty_ElementCount:
         if (bus(scope) || global(scope)) bytes = sizeof(UInt32);
@@ -488,7 +507,9 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
 #endif
     case kAudioUnitProperty_StreamFormat:
         return copyProperty(data, size, scope == kAudioUnitScope_Input ? unit.host.input : unit.host.output[element]);
-    case kAudioUnitProperty_SampleRate: return copyProperty(data, size, sampleRate);
+    case kAudioUnitProperty_SampleRate:
+        return copyProperty(data, size, scope == kAudioUnitScope_Input ? unit.host.input.mSampleRate
+                                                                       : unit.host.output[element].mSampleRate);
     case kAudioUnitProperty_ElementCount:
         return copyProperty(data, size, scope == kAudioUnitScope_Output ? unit.host.outputCount : UInt32{1});
     case kAudioUnitProperty_ElementName:
@@ -497,7 +518,11 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     case kAudioUnitProperty_SetRenderCallback: return copyProperty(data, size, unit.host.pull.load(std::memory_order_acquire));
     case kAudioUnitProperty_InPlaceProcessing: return copyProperty(data, size, UInt32{0});
     case kAudioUnitProperty_SupportedNumChannels: return copyProperty(data, size, std::array<AUChannelInfo, 2>{{{2, 2}, {2, -4}}});
-    case kAudioUnitProperty_Latency: return copyProperty(data, size, lex480::latency(unit.routing.load().mode) / sampleRate);
+    case kAudioUnitProperty_Latency: {
+        const auto rate = unit.host.output[0].mSampleRate;
+        const auto samples = lex480::au_rate::HostSampleRate::latencyAt(rate, lex480::latency(unit.routing.load().mode));
+        return copyProperty(data, size, samples / rate);
+    }
     case kAudioUnitProperty_TailTime: return copyProperty(data, size, tailSeconds(unit));
     case kAudioUnitProperty_ParameterList: {
         std::array<AudioUnitParameterID, parameters.size() + 1> visible;
@@ -755,6 +780,16 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         std::memcpy(&proposed, data, size);
         if (!validFormat(proposed)) return kAudioUnitErr_FormatNotSupported;
         (scope == kAudioUnitScope_Input ? unit.host.input : unit.host.output[element]) = proposed;
+    } else if (property == kAudioUnitProperty_SampleRate) {
+        double rate;
+        std::memcpy(&rate, data, size);
+        if (!lex480::au_rate::HostSampleRate::supports(rate)) return kAudioUnitErr_FormatNotSupported;
+        if (global(scope)) {
+            unit.host.input.mSampleRate = rate;
+            for (auto& output : unit.host.output) output.mSampleRate = rate;
+        } else {
+            (scope == kAudioUnitScope_Input ? unit.host.input : unit.host.output[element]).mSampleRate = rate;
+        }
     } else if (property == kAudioUnitProperty_ElementCount) {
         const auto count = *static_cast<const UInt32*>(data);
         if (count < 1 || count > unit.host.output.size()) return kAudioUnitErr_InvalidPropertyValue;
@@ -763,7 +798,7 @@ OSStatus setProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     } else if (property == kAudioUnitProperty_MaximumFramesPerSlice) {
         UInt32 frames;
         std::memcpy(&frames, data, size);
-        if (frames == 0 || frames > maxFrames) return kAudioUnitErr_TooManyFramesToProcess;
+        if (frames == 0 || frames > maxHostFrames) return kAudioUnitErr_TooManyFramesToProcess;
         unit.host.limit = frames;
     }
     return noErr;
@@ -826,11 +861,13 @@ OSStatus schedule(void* instance, const AudioUnitParameterEvent* events, UInt32 
         if (!global(event.scope) || event.element != 0 || event.eventType != kParameterEvent_Immediate ||
             event.eventValues.immediate.bufferOffset >= unit.host.limit) return kAudioUnitErr_InvalidParameter;
         const auto id = event.parameter;
+        const auto engineOffset = static_cast<unsigned>(unit.host.mainRate.eventFrame(
+            unit.host.mainRate.eventTime(event.eventValues.immediate.bufferOffset)));
 #ifdef LEX480_FACTORY_REVERBS
         if (id == larc::globalMix) {
             const auto percent = larc::wetMixWord(event.eventValues.immediate.value);
             if (percent == larc::invalid) return kAudioUnitErr_InvalidParameterValue;
-            staged[i] = {event.eventValues.immediate.bufferOffset, id, percent, 0, 0};
+            staged[i] = {engineOffset, id, percent, 0, 0};
             continue;
         }
 #endif
@@ -842,7 +879,7 @@ OSStatus schedule(void* instance, const AudioUnitParameterEvent* events, UInt32 
 #ifdef LEX480_FACTORY_REVERBS
         if (id == program) machine = unit.programDestination(word, route);
 #endif
-        staged[i] = {event.eventValues.immediate.bufferOffset, id, word, machine, unit.tokenForMachine(machine)};
+        staged[i] = {engineOffset, id, word, machine, unit.tokenForMachine(machine)};
     }
     for (unsigned i = 0; i < count; ++i) {
         const auto& edit = staged[i];
@@ -876,24 +913,8 @@ bool sameRenderTime(const AudioTimeStamp& a, const AudioTimeStamp& b) noexcept {
     return (shared & kAudioTimeStampHostTimeValid) && a.mHostTime == b.mHostTime;
 }
 
-OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTimeStamp& timestamp, UInt32 frames) {
-    const auto pull = unit.host.pull.load(std::memory_order_acquire);
-    if (!pull.inputProc) return kAudioUnitErr_NoConnection;
-    const bool separate = planar(unit.host.input);
-    AudioBuffers input{separate ? 2u : 1u, {
-        {separate ? 1u : 2u, frames * unit.host.input.mBytesPerFrame, unit.host.inputSamples.data()},
-        {1, frames * static_cast<UInt32>(sizeof(float)), unit.host.inputSamples.data() + maxFrames},
-    }};
-    flags &= ~kAudioUnitRenderAction_OutputIsSilence;
-    const auto pulled = pull.inputProc(pull.inputProcRefCon, &flags, &timestamp, 0, frames, input.list());
-    if (pulled) return pulled;
-    if (!validBuffers(input.list(), unit.host.input, frames)) return kAudioUnitErr_FormatNotSupported;
-    const auto* left = static_cast<const float*>(input.buffers[0].mData);
-    const auto* right = separate ? static_cast<const float*>(input.buffers[1].mData) : left + 1;
-    const unsigned stride = separate ? 1 : 2;
-    const auto route = unit.routing.load();
-    auto& main = unit.host.renderCache[0];
-    auto& aux = unit.host.renderCache[1];
+OSStatus renderEngineBuses(Unit& unit, lex480::Routing route, const float* left, const float* right,
+                           unsigned stride, unsigned frames, float* main, float* aux, float* dryGain = nullptr) {
 #ifdef LEX480_FACTORY_REVERBS
     const bool killDry = unit.dryKilled();
     adoptPrograms(unit);
@@ -902,6 +923,11 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
     if (!unit.boards[0].engine || !unit.boards[1].engine) {
         unit.scheduledCount = 0;
         for (unsigned i = 0; i < frames; ++i) {
+            if (dryGain) {
+                aux[2*i] = main[2*i] = aux[2*i+1] = main[2*i+1] = 0.0f;
+                dryGain[2*i] = dryGain[2*i+1] = 1.0f;
+                continue;
+            }
             auto saved = unit.delayedDry(left[i * stride], right[i * stride], route.mode);
 #ifdef LEX480_FACTORY_REVERBS
             if (killDry) saved = {};
@@ -916,11 +942,12 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
         unit.pcmIn[2*i] = pcm(left[i * stride]);
         unit.pcmIn[2*i+1] = pcm(right[i * stride]);
     }
-    if (!renderAudio(unit, frames, route.mode)) return kAudioUnitErr_CannotDoInCurrentContext;
+    if (frames && !renderAudio(unit, frames, route.mode)) return kAudioUnitErr_CannotDoInCurrentContext;
 #ifdef LEX480_FACTORY_REVERBS
     for (unsigned i = 0; i < frames; ++i) {
         const auto result = mixOutput(unit, route, unit.host.outputCount == 2, killDry, i,
-                                      left[i * stride], right[i * stride]);
+                                      dryGain ? 0.0f : left[i * stride], dryGain ? 0.0f : right[i * stride]);
+        if (dryGain) dryGain[2*i] = dryGain[2*i+1] = 1.0f - unit.outputMix.gain;
         main[2*i] = result.main[0];
         main[2*i+1] = result.main[1];
         aux[2*i] = result.aux[0];
@@ -930,8 +957,88 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
     for (unsigned i = 0; i < 2 * frames; ++i) {
         main[i] = monitorSample(unit.pcmOut[i], unit.pcmAux[i], route, unit.host.outputCount == 2);
         aux[i] = unit.pcmAux[i] / pcmScale;
+        if (dryGain) dryGain[i] = 0.0f;
     }
 #endif
+    return noErr;
+}
+
+OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTimeStamp& timestamp, UInt32 frames) {
+    const auto pull = unit.host.pull.load(std::memory_order_acquire);
+    if (!pull.inputProc) return kAudioUnitErr_NoConnection;
+    const bool separate = planar(unit.host.input);
+    AudioBuffers input{separate ? 2u : 1u, {
+        {separate ? 1u : 2u, frames * unit.host.input.mBytesPerFrame, unit.host.inputSamples.data()},
+        {1, frames * static_cast<UInt32>(sizeof(float)), unit.host.inputSamples.data() + maxHostFrames},
+    }};
+    flags &= ~kAudioUnitRenderAction_OutputIsSilence;
+    const auto pulled = pull.inputProc(pull.inputProcRefCon, &flags, &timestamp, 0, frames, input.list());
+    if (pulled) return pulled;
+    if (!validBuffers(input.list(), unit.host.input, frames)) return kAudioUnitErr_FormatNotSupported;
+    const auto* left = static_cast<const float*>(input.buffers[0].mData);
+    const auto* right = separate ? static_cast<const float*>(input.buffers[1].mData) : left + 1;
+    const unsigned stride = separate ? 1 : 2;
+    const auto route = unit.routing.load();
+    auto& main = unit.host.renderCache[0];
+    auto& aux = unit.host.renderCache[1];
+    if (unit.host.input.mSampleRate == sampleRate) {
+        for (unsigned offset = 0; offset < frames;) {
+            const auto count = std::min(frames - offset, maxFrames);
+            if (const auto status = renderEngineBuses(unit, route, left + offset * stride, right + offset * stride,
+                                                     stride, count, main.data() + 2 * offset, aux.data() + 2 * offset))
+                return status;
+            offset += count;
+        }
+        return noErr;
+    }
+    auto& mainRate = unit.host.mainRate;
+    auto& auxRate = unit.host.auxRate;
+    const auto engineDelay = lex480::latency(route.mode);
+    using lex480::au_rate::StereoInput;
+    using lex480::au_rate::StereoOutput;
+    const auto asInput = [](const auto& data) { return StereoInput{data.data(), data.data()+1, 2}; };
+    const auto asOutput = [](auto& data) { return StereoOutput{data.data(), data.data()+1, 2}; };
+    const auto src = StereoInput{left, right, stride};
+    auto& engineIn = unit.host.bridge[0];
+    auto& engineMain = unit.host.bridge[1];
+    auto& engineAux = unit.host.bridge[2];
+    auto& engineGain = unit.host.bridge[3];
+    auto& hostGain = unit.host.hostGain;
+    for (unsigned offset = 0; offset < frames;) {
+        const auto count = std::min(frames - offset, mainRate.chunkSize());
+        const auto converted = mainRate.convertInput(src, offset, count, asOutput(engineIn));
+        if (const auto status = renderEngineBuses(unit, route, engineIn.data(), engineIn.data()+1, 2, converted,
+                                                 engineMain.data(), engineAux.data(), engineGain.data()))
+            return status;
+        mainRate.convertOutput(asInput(engineMain), asOutput(main), offset, count, engineDelay);
+        auxRate.convertOutput(asInput(engineAux), asOutput(aux), offset, count, engineDelay);
+        unit.host.gainRate.convertOutput(asInput(engineGain), asOutput(hostGain), 0, count, engineDelay);
+#ifdef LEX480_FACTORY_REVERBS
+        const bool killed = unit.dryKilled();
+#else
+        const bool killed = false;
+#endif
+#ifdef LEX480_EXTERNAL_ROM
+        const bool empty = !unit.boards[0].engine || !unit.boards[1].engine;
+#else
+        const bool empty = false;
+#endif
+        // The global mix is outside the 48 kHz processor: delay pristine
+        // host-rate dry by the reported latency and resample only the wet buses
+        // and the envelope of their complementary dry gain.
+        const auto hostDelay = mainRate.latency(engineDelay);
+        for (unsigned i = 0; i < count; ++i) {
+            auto gain = killed ? 0.0f : empty ? 1.0f : std::clamp(hostGain[2*i], 0.0f, 1.0f);
+            if (gain > 1.0f - 0.000002f) gain = 1.0f;
+            const auto dry = mainRate.delayedDry(src[offset+i], hostDelay);
+            const auto j = 2 * (offset + i);
+            main[j] += gain * dry[0]; main[j+1] += gain * dry[1];
+            if (unit.host.outputCount == 2 || empty) {
+                aux[j] += gain * dry[0]; aux[j+1] += gain * dry[1];
+            }
+        }
+        offset += count;
+    }
     return noErr;
 }
 
@@ -957,7 +1064,7 @@ OSStatus render(void* instance, AudioUnitRenderActionFlags* flags, const AudioTi
         auto& plane = output->mBuffers[i];
         if (!plane.mData)
             plane = {separate ? 1u : 2u, frames * outputFormat.mBytesPerFrame,
-                     unit.host.outputSamples[element].data() + i * maxFrames};
+                     unit.host.outputSamples[element].data() + i * maxHostFrames};
     }
     if (!validBuffers(output, outputFormat, frames)) return kAudioUnitErr_FormatNotSupported;
 
@@ -995,6 +1102,13 @@ OSStatus reset(void* instance, AudioUnitScope scope, AudioUnitElement element) {
     if (element >= (scope == kAudioUnitScope_Output ? unit.host.outputCount : 1)) return kAudioUnitErr_InvalidElement;
     unit.clearAudio();
     unit.host.cachedFrames = 0;
+    unit.host.mainRate.reset();
+    unit.host.auxRate.reset();
+    unit.host.gainRate.reset();
+#ifdef LEX480_FACTORY_REVERBS
+    const float initialDry = 1.0f - static_cast<float>(unit.wetMix.load(std::memory_order_relaxed)) / larc::fullWet;
+    unit.host.gainRate.primeOutput({initialDry, initialDry});
+#endif
     return noErr;
 }
 
