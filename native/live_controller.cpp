@@ -5,6 +5,9 @@
 #include "mastering_controls.hpp"
 #include "parametric_eq_controls.hpp"
 #include "pcode_cpu.hpp"
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+#include "parameter_smoothing.hpp"
+#endif
 #include "random_hall_controls.hpp"
 #include "rom_v410.hpp"
 
@@ -342,6 +345,12 @@ public:
     void clearAudio() noexcept {
         lastInput.fill(0);
         peak.fill(0);
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+        delayAddressWrites = {};
+#endif
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+        parameterSmoothing = {};
+#endif
         lex480_hsp_clear_audio(hsp.get());
     }
     int render(const std::uint32_t*, std::int32_t*, unsigned, const Lex480Edit*, unsigned, Lex480Metrics*) noexcept;
@@ -488,6 +497,9 @@ private:
     void appendHallGain(unsigned processor, std::uint8_t opcode, std::uint8_t slot, std::uint8_t format,
                         unsigned value);
     void queueEdit(const Lex480Edit&);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    bool smoothCoefficients(unsigned parameter) const noexcept;
+#endif
     void pumpHost();
     void publishHostBus();
     bool pitchHostWait();
@@ -633,6 +645,16 @@ private:
     void runNativeFreeze();
     std::array<Z80Command, 128> nativeCommands{};
     unsigned nextNativeCommand = 0, nativeCommandCount = 0;
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    struct DelayAddressWrite {
+        unsigned offsetWord = words;
+        std::array<std::uint8_t, 2> lanes{};
+    };
+    std::array<DelayAddressWrite, 2> delayAddressWrites{};
+#endif
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    ParameterEdits<maxFrames + 4> parameterSmoothing;
+#endif
     std::vector<std::uint8_t> record;
     std::array<AdcGates, maxFrames + 4> adcGates{};
     std::array<unsigned, 2> peak{};
@@ -834,6 +856,9 @@ void Controller::emit(std::uint64_t tick, int id, Event kind, unsigned pc, unsig
     if (kind == Strobe && !pageRequest && address != 0x4002 && address != 0x4003)
         fail("Live board strobe requires phase support", address);
     if (pageRequest) slaves[id].requestedPage = value & 1;
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    if (kind == ParameterDone) parameterSmoothing.finish(tick / words);
+#endif
     if (kind != Wcs) return;
     auto& slave = slaves[id];
     const auto index = static_cast<unsigned>(wcsIndex(address));
@@ -841,6 +866,19 @@ void Controller::emit(std::uint64_t tick, int id, Event kind, unsigned pc, unsig
     const auto shift = 8 * (index / words);
     auto& word = slave.wcs[selected][index % words];
     word = (word & ~(std::uint64_t{255} << shift)) | (std::uint64_t{value} << shift);
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    auto& write = delayAddressWrites[id];
+    if (write.offsetWord == index % words && shift < 16 && slave.irqReturn >= 0) {
+        auto& lanes = write.lanes[selected];
+        lanes |= static_cast<std::uint8_t>(1u << (shift / 8));
+        if (lanes == 3) {
+            // The firmware offsets some Random Hall taps by a sample. Use
+            // the two SRAM writes, which will become visible at the WCS fetch.
+            lex480_hsp_expect_delay_address(hsp.get(), id, write.offsetWord, static_cast<std::uint16_t>(word), true);
+            write = {};
+        }
+    }
+#endif
     if (selected == slave.active) ++wcsWrites[id];
 }
 
@@ -987,6 +1025,9 @@ void Controller::advanceSlave(unsigned id, std::uint64_t stop) {
             if constexpr (!Startup) emit(slave.tick, id, Reti, pc, mailbox, 0);
             slave.irqReturn = -1;
             slave.irqComplete = slave.tick;
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+            delayAddressWrites[id] = {};
+#endif
         }
     }
 }
@@ -1215,6 +1256,22 @@ void Controller::advanceNativeEdit() {
     }
     if (usesHallControl() || nativeFamily == ControlFamily::Ambience || nativeFamily == ControlFamily::RandomHall)
         loadHallCommandData(message.processor, message.opcode);
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+    // A Spread, Decay Optimization or startup command may replace the same address.
+    if (dabFeedback && (usesHallControl() || nativeFamily == ControlFamily::RandomHall || nativeFamily == ControlFamily::Ambience)
+        && (message.opcode == 0x07 || message.opcode == 0x08 || message.opcode == 0x37 || message.opcode == 0x38)
+        && message.firstByte == 1 && message.size >= 3) {
+        const auto offsetWord = (message.data[0] + hallWcsRotation) % words;
+        auto& write = delayAddressWrites[message.processor];
+        write = {};
+        lex480_hsp_expect_delay_address(hsp.get(), message.processor, offsetWord, 0, false);
+        const bool retuneReverbTaps = message.opcode == 0x07
+            && (current.parameter == hallPreDelay || current.parameter == hallSpread
+                || (nativeFamily == ControlFamily::RandomHall && current.parameter == randomHallDecayOptimization)
+                || (nativeFamily == ControlFamily::Ambience && (current.parameter == 9 || current.parameter == 10)));
+        if (retuneReverbTaps || message.opcode == 0x38) write.offsetWord = offsetWord;
+    }
+#endif
     sendZ80(message.processor, message.opcode, std::span(message.data).first(message.size), message.firstByte);
     waitingSlave = message.processor;
 }
@@ -1288,6 +1345,38 @@ bool Controller::pitchHostWait() {
     return false;
 }
 
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+bool Controller::smoothCoefficients(unsigned parameter) const noexcept {
+    if (usesHallControl() || nativeFamily == ControlFamily::RandomHall) {
+        if (parameter == hallSize) return false;
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+        const auto echoLimit = usesHallControl() ? hallFirstFilter : 15u;
+        const bool echoTime = parameter >= hallFirstEcho && parameter < echoLimit && (parameter - hallFirstEcho) % 2 == 0;
+        return parameter != hallPreDelay && parameter != hallSpread && !echoTime;
+#else
+        return true;
+#endif
+    }
+    switch (nativeFamily) {
+    case ControlFamily::Ambience:
+        return parameter != AmbienceControls::size && parameter < 9;
+    case ControlFamily::TwinDelays:
+        // The Z80 silences the tap before moving its address.
+        return parameter < delay1L || (parameter >= firstDelayFeedback && parameter != delayMaster);
+    case ControlFamily::Effects:
+        return true;
+    case ControlFamily::PrimeTime:
+        return parameter == 6 || parameter >= 15; // Mix, treble and pan.
+    case ControlFamily::Pitch:
+        return parameter >= 2 && parameter <= 4; // Feedback and mix.
+    case ControlFamily::Panorama:
+        return parameter < 5; // Input and gain controls.
+    default:
+        return masteringFamily != 0;
+    }
+}
+#endif
+
 void Controller::pumpHost() {
     if (fault) return;
     if (nativeFreeze.slave >= 0 || (!editing && nativeFreezeRunnable())) {
@@ -1339,6 +1428,11 @@ void Controller::pumpHost() {
         if (current.parameter != lex480LarcActionEdit) {
             const auto offset = 16 + 2 * current.parameter;
             if (offset + 1 < record.size()) {
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+                const auto prior = (unsigned{record[offset]} << 8) | record[offset + 1];
+                if (prior != current.value && smoothCoefficients(current.parameter))
+                    parameterSmoothing.beginCoefficients();
+#endif
                 record[offset] = static_cast<std::uint8_t>(current.value >> 8);
                 record[offset + 1] = static_cast<std::uint8_t>(current.value);
             }
@@ -1618,11 +1712,17 @@ unsigned Controller::audio(std::uint64_t start, const std::uint32_t* input, std:
         if (produced) {
             if ((!haveContext || context[0] != previous || context[1] != last || context[2] != raw) &&
                 !prepareHsp(frame - 1)) return written;
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            lex480_hsp_control_frame(hsp.get(), frame - 1, parameterSmoothing.wasTracking(frame - 1));
+#endif
             HspRenderError detail;
             if (!lex480_hsp_render(hsp.get(), lastInput.data(), output + 2 * written, 1, &detail)) {
                 hspRenderFault(frame - 1, detail);
                 return written;
             }
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            parameterSmoothing.applyResetEnvelope(frame - 1, output + 2 * written);
+#endif
             ++written;
             previous = last;
         }
@@ -1812,14 +1912,24 @@ int Controller::render(const std::uint32_t* input, std::int32_t* output, unsigne
         if (fault) return -1;
         const auto* frameInput = input + 2 * i;
         if (dabFeedback) {
-            written += traceEvents ? feedbackFrame<true>(frameInput, output + 2 * written)
-                                   : feedbackFrame<false>(frameInput, output + 2 * written);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            lex480_hsp_control_frame(hsp.get(), frames, parameterSmoothing.observeCoefficients(frames));
+#endif
+            const auto rendered = traceEvents ? feedbackFrame<true>(frameInput, output + 2 * written)
+                                              : feedbackFrame<false>(frameInput, output + 2 * written);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            if (rendered) parameterSmoothing.applyResetEnvelope(frames - 1, output + 2 * written);
+#endif
+            written += rendered;
         } else {
             const auto end = (frames + 1) * words;
             const auto irqBoundary = timer(end, frameInput);
             if (!fault) advance(end);
             for (unsigned id = 0; id < slaves.size(); ++id) advanceWcs(id, end);
             capturePeaks(frameInput, irqBoundary, false);
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+            parameterSmoothing.capture(frames);
+#endif
         }
         if (fault) return -1;
         ++frames;

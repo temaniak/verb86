@@ -9,7 +9,7 @@ namespace lex480::playback {
 
 template<std::size_t Count>
 struct SessionData {
-    static constexpr std::uint32_t format = Count == larc::legacyControlCount ? 0x56423833 : 0x56423834;
+    static constexpr std::uint32_t format = Count == larc::legacyControlCount ? 0x56423833 : 0x56423835;
     std::uint32_t version = format;
     Routing route;
     std::uint32_t legacySelection = 0;
@@ -24,11 +24,20 @@ using LegacySession = SessionData<larc::legacyControlCount>;
 static_assert(std::has_unique_object_representations_v<Session>);
 static_assert(std::has_unique_object_representations_v<LegacySession>);
 
+inline bool upgradeDryFlags(Session& state) noexcept {
+    if (!state.route.valid() || state.dryFlags > 7) return false;
+    const auto mode = state.route.mode;
+    const unsigned mask = mode == Configuration::Legacy ? 1u : mode == Configuration::Single ? 2u : 6u;
+    state.dryFlags = (state.dryFlags & mask) != 0;
+    state.version = Session::format;
+    return true;
+}
+
 inline bool decodeSession(Session& state, const void* bytes, std::size_t size) noexcept {
     if (!bytes) return false;
     if (size == sizeof(Session)) {
         std::memcpy(&state, bytes, size);
-        return state.version == Session::format;
+        return state.version == Session::format || (state.version == 0x56423834 && upgradeDryFlags(state));
     }
     const bool wetStored = size == sizeof(LegacySession);
     if (!wetStored && size != offsetof(LegacySession, wetMix)) return false;
@@ -45,7 +54,7 @@ inline bool decodeSession(Session& state, const void* bytes, std::size_t size) n
         state.words[m].fill(larc::invalid);
         std::copy(old.words[m].begin(), old.words[m].end(), state.words[m].begin());
     }
-    return true;
+    return upgradeDryFlags(state);
 }
 
 template<typename Unit>
@@ -53,12 +62,11 @@ Session saveSession(const Unit& unit) noexcept {
     Session state;
     state.route = unit.routing.load();
     state.legacySelection = static_cast<std::uint32_t>(unit.legacySelection.load());
-    state.dryFlags = unit.killDry.load();
+    state.dryFlags = unit.dryKilled();
     state.wetMix = unit.wetMix.load();
     for (unsigned m = 0; m < state.positions.size(); ++m) {
         const auto token = unit.bank.desired(m);
         state.positions[m] = factory::Bank::index(m, token);
-        state.dryFlags |= static_cast<std::uint32_t>(unit.machineDry[m].load()) << (m + 1);
         for (auto id : parameters)
             state.words[m][id] = unit.editedWord(m, id, token);
     }
@@ -68,7 +76,7 @@ Session saveSession(const Unit& unit) noexcept {
 template<typename Unit>
 bool restoreSession(Unit& unit, const Session& state) {
     if (state.version != Session::format || !state.route.valid() || state.legacySelection > 1 ||
-        state.dryFlags > 7 || state.wetMix > larc::fullWet)
+        state.dryFlags > 1 || state.wetMix > larc::fullWet)
         return false;
     for (unsigned m = 0; m < state.positions.size(); ++m) {
         const auto position = state.positions[m];
@@ -98,9 +106,7 @@ bool restoreSession(Unit& unit, const Session& state) {
                 factory::Bank::hasFader(larc::controls[id], m, wanted))
                 unit.setWord(m, id, state.words[m][id], wanted);
     }
-    for (unsigned m = 0; m < state.positions.size(); ++m)
-        unit.machineDry[m].store((state.dryFlags & (2u << m)) != 0);
-    unit.killDry.store((state.dryFlags & 1u) != 0);
+    unit.setKillDry(state.dryFlags != 0);
     unit.legacySelection.store(state.legacySelection);
     unit.wetMix.store(state.wetMix);
     unit.routing.store(state.route);

@@ -1,4 +1,7 @@
 #include "larc_editor.hpp"
+#include "larc_retro_style.hpp"
+#include "larc_retro_plot.hpp"
+#include "larc_retro_wordmark.hpp"
 #include "larc_fader_names.hpp"
 #include "factory_availability.hpp"
 #include <algorithm>
@@ -6,6 +9,9 @@
 #include "rom_v410.hpp"
 #include <array>
 #include <cstdlib>
+#include <limits>
+#include <numeric>
+#include <vector>
 #include <utility>
 
 namespace {
@@ -26,7 +32,11 @@ struct BrowserBank {
     }
     BrowserBank(const BrowserBank&) = delete;
 };
-struct PageFader { std::uint32_t id; const char* shortName; const char* actionTitle = nullptr; };
+struct PageFader {
+    std::uint32_t id = larc::invalid;
+    const char* shortName = "";
+    const char* actionTitle = nullptr;
+};
 using LarcPage = std::array<PageFader, 6>;
 struct BrowserLayout { unsigned algorithm; std::span<const LarcPage> pages; const char* name; };
 #include "browser-banks.inc"
@@ -35,23 +45,32 @@ struct BrowserLayout { unsigned algorithm; std::span<const LarcPage> pages; cons
 using juce::dontSendNotification;
 using juce::Justification;
 
-constexpr int panelWidth = 768, panelHeight = 512;
+constexpr int panelWidth = 552, panelHeight = 413;
 constexpr std::array zooms{60, 75, 90, 100, 125};
 constexpr unsigned initialZoom = 1;
-constexpr std::array<unsigned, 2> dryIDs{32, 33};
 
-const juce::Colour paper{0xfff1ede6}, ink{0xff141614}, screen{0xff24352b};
-const juce::Colour rule{0xff62625b}, selectedKey{0xffd0cdc5};
+struct DelayControl { unsigned delay, level, feedback, pan, input, returnTo; };
+constexpr std::array<DelayControl, 4> delayControls{{
+    {2, 38, 7, 36, 0, 0}, {6, 39, 8, 37, 1, 1},
+    {9, 40, 11, larc::invalid, 0, 1}, {10, 41, 12, larc::invalid, 1, 0}
+}};
+
+
+using namespace retro;
+using PanelButton = retro::Button;
+
+juce::String bankLabel(const BrowserBank& bank) {
+    return "B" + juce::String::fromUTF8(bank.title);
+}
+
+const juce::Rectangle<int> plotBounds{152, 73, 393, 156};
+const juce::Rectangle<int> detailBounds{336, 44, 209, 26};
+constexpr int faderLeft = 152, faderTop = 232, faderWidth = 63, faderHeight = 116, faderValueY = 380;
+constexpr int pageRowY = 288, railControlWidth = 134, railBottom = 410;
 
 lex480::EditorSize sizeAtZoom(unsigned index) {
     return {juce::roundToInt(panelWidth * zooms[index] / 100.0),
             juce::roundToInt(panelHeight * zooms[index] / 100.0)};
-}
-
-juce::Font font(float size, bool bold = false, bool mono = false) {
-    return juce::Font(juce::FontOptions(mono ? juce::Font::getDefaultMonospacedFontName()
-                                             : juce::Font::getDefaultSansSerifFontName(),
-                                       size, bold ? juce::Font::bold : juce::Font::plain));
 }
 
 void setupLabel(juce::Label& label, juce::Font type, juce::Colour color, Justification alignment) {
@@ -69,12 +88,16 @@ unsigned mixID(const BrowserLayout& layout) {
     return larc::invalid;
 }
 
-int mixPercent(unsigned id, unsigned word) {
-    const char* label = larc::controls[id].labels[word];
-    return std::string_view(label) == "ALL EFFECTS" ? 100 : std::atoi(label);
+unsigned displayWord(unsigned id, unsigned raw) {
+    const auto& control = larc::controls[id];
+    if (raw == control.factoryOnlyWord) return raw;
+    return static_cast<unsigned>(std::clamp<int>(static_cast<std::int16_t>(raw), 0, control.last));
 }
 
-enum class Face { Key, Caption, Readout, ScreenLabel, ScreenKey, MenuRow, Machine, TwoLineKey };
+int mixPercent(unsigned id, unsigned word) {
+    const char* label = larc::controls[id].labels[displayWord(id, word)];
+    return std::string_view(label) == "ALL EFFECTS" ? 100 : std::atoi(label);
+}
 
 class MixReadout final : public juce::Label {
 public:
@@ -98,7 +121,7 @@ public:
 
     void showPercent(unsigned value) {
         percent = value;
-        if (!isBeingEdited()) setText(juce::String(value) + "% Wet", dontSendNotification);
+        if (!isBeingEdited()) setText(juce::String(value) + "% WET", dontSendNotification);
     }
     std::function<void(unsigned)> changed;
 
@@ -117,149 +140,107 @@ private:
     int initialPercent = larc::fullWet;
 };
 
-class PanelButton final : public juce::Button {
-public:
-    PanelButton() : Button("") {}
-
-    void style(Face nextFace, juce::Font nextFont) {
-        face = nextFace;
-        type = nextFont;
-    }
-
-private:
-    void paintButton(juce::Graphics& g, bool hover, bool down) override {
-        const auto bounds = getLocalBounds();
-        const bool outline = face == Face::Key || face == Face::ScreenKey ||
-                             face == Face::Machine || face == Face::TwoLineKey;
-        const bool inScreen = face == Face::ScreenKey || face == Face::ScreenLabel;
-        const bool activeMachine = face == Face::Machine && getToggleState();
-        auto textColor = (inScreen || activeMachine ? paper : ink).withMultipliedAlpha(isEnabled() ? 1.0f : .54f);
-        if (outline) {
-            const auto shape = bounds.toFloat().reduced(.6f);
-            auto fill = inScreen || activeMachine ? screen : getToggleState() ? selectedKey : paper;
-            if (isEnabled() && (hover || down)) fill = fill.interpolatedWith(rule, down ? .23f : .11f);
-            g.setColour(fill);
-            g.fillRoundedRectangle(shape, 3.0f);
-            g.setColour(textColor);
-            g.drawRoundedRectangle(shape, 3.0f, inScreen ? 1.7f : 1.0f);
-        }
-        if (face == Face::MenuRow && (hover || down || getToggleState())) {
-            g.setColour(selectedKey);
-            g.fillRoundedRectangle(bounds.toFloat().reduced(1.0f), 3.0f);
-        }
-        g.setColour(textColor);
-        g.setFont(type);
-        const auto textBounds = bounds.reduced(outline ? 4 : 1, 2);
-        const auto text = getButtonText();
-        const auto alignment = outline || face == Face::Readout ? Justification::centred : Justification::centredLeft;
-        const juce::Graphics::ScopedSaveState save(g);
-        g.reduceClipRegion(textBounds);
-        if (face == Face::TwoLineKey)
-            drawKeyText(g, text, textBounds);
-        else
-            g.drawFittedText(text, textBounds, alignment, 1, .6f);
-    }
-
-    void drawKeyText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int> bounds) const {
-        const auto width = [&](const juce::String& line) { return juce::GlyphArrangement::getStringWidth(type, line); };
-        auto breakAt = text.indexOfChar('\n');
-        if (breakAt < 0 && width(text) > bounds.getWidth()) {
-            float best = width(text);
-            for (int space = text.indexOfChar(' '); space >= 0; space = text.indexOfChar(space + 1, ' ')) {
-                const auto widest = std::max(width(text.substring(0, space)), width(text.substring(space + 1)));
-                if (widest < best) {
-                    breakAt = space;
-                    best = widest;
-                }
-            }
-        }
-        const auto first = breakAt < 0 ? text : text.substring(0, breakAt);
-        const auto second = breakAt < 0 ? juce::String{} : text.substring(breakAt + 1);
-        const auto widest = std::max(width(first), width(second));
-        const auto availableWidth = static_cast<float>(bounds.getWidth() - 1);
-        if (widest > availableWidth) g.setFont(type.withHeight(type.getHeight() * availableWidth / widest));
-        if (second.isEmpty()) {
-            g.drawText(first, bounds, Justification::centred, false);
-        } else {
-            auto top = bounds.removeFromTop(bounds.getHeight() / 2);
-            g.drawText(first, top, Justification::centred, false);
-            g.drawText(second, bounds, Justification::centred, false);
-        }
-    }
-
-    Face face = Face::Key;
-    juce::Font type{juce::FontOptions{15.0f}};
-};
-
 class ProgramPicker final : public juce::Component {
 public:
-    ProgramPicker(std::function<void(const BrowserBank&)> preview, std::function<void(const BrowserProgram&)> choose)
-        : previewBank(std::move(preview)), chooseProgram(std::move(choose)) {
+    ProgramPicker(retro::Look& look, std::function<void(const BrowserBank&)> preview,
+                  std::function<void(const BrowserProgram&)> choose)
+        : palette(look.colours), previewBank(std::move(preview)), chooseProgram(std::move(choose)) {
         setName("Banks and Programs");
         setWantsKeyboardFocus(true);
-        bankViewport.setViewedComponent(&bankList, false);
-        bankViewport.setScrollBarsShown(true, false);
-        addAndMakeVisible(bankViewport);
-        algorithms.style(Face::MenuRow, font(12, true));
-        algorithms.setButtonText("ALGORITHMS " + juce::String::fromUTF8("▾"));
-        algorithms.onClick = [this] { showAlgorithms(); };
-        addAndMakeVisible(algorithms);
-        for (unsigned i = 0; i < bankRows.size(); ++i) {
-            auto& row = bankRows[i];
-            row.style(Face::MenuRow, font(14, true));
-            row.setButtonText(juce::String::fromUTF8(browserBanks[i].title));
-            row.onClick = [this, i] { selectBank(browserBanks[i]); previewBank(browserBanks[i]); };
-            bankList.addAndMakeVisible(row);
+        for (auto* view : {&groupViewport, &programViewport}) {
+            view->setLookAndFeel(&look);
+            view->setScrollBarsShown(true, false);
+            view->setScrollBarThickness(6);
+            addAndMakeVisible(*view);
         }
-        for (unsigned i = 0; i < programRows.size(); ++i) {
-            auto& row = programRows[i];
-            row.style(Face::MenuRow, font(14));
+        groupViewport.setViewedComponent(&groupList, false);
+        programViewport.setViewedComponent(&programList, false);
+        bankTab.setPalette(palette);
+        algorithmTab.setPalette(palette);
+        bankTab.setButtonText("BANK");
+        algorithmTab.setButtonText("ALG");
+        bankTab.setComponentID("lex480-picker-bank-mode");
+        algorithmTab.setComponentID("lex480-picker-alg-mode");
+        bankTab.onClick = [this] { switchMode(false); };
+        algorithmTab.onClick = [this] { switchMode(true); };
+        addAndMakeVisible(bankTab);
+        addAndMakeVisible(algorithmTab);
+        for (std::size_t i = 0; i < bankRows.size(); ++i) {
+            auto& row = bankRows[i];
+            row.setFace(Face::Row);
+            row.setPalette(palette);
+            row.setButtonText(bankLabel(browserBanks[i]));
             row.onClick = [this, i] {
-                if (!bank || i >= bank->programs.size()) return;
-                setVisible(false);
-                chooseProgram(bank->programs[i]);
+                bank = &browserBanks[i];
+                previewBank(*bank);
+                if (bankOnly) setVisible(false);
+                else refreshLists(false);
             };
-            addAndMakeVisible(row);
+            groupList.addChildComponent(row);
+        }
+        for (std::size_t i = 0; i < algorithmRows.size(); ++i) {
+            auto& row = algorithmRows[i];
+            row.setFace(Face::Row);
+            row.setPalette(palette);
+            row.setButtonText(juce::String::fromUTF8(browserLayouts[i].name).toUpperCase());
+            row.onClick = [this, i] {
+                algorithm = browserLayouts[i].algorithm;
+                refreshLists(false);
+            };
+            groupList.addChildComponent(row);
         }
     }
 
-    void show(const BrowserBank& initial, const BrowserProgram* sounding) {
+    ~ProgramPicker() override {
+        groupViewport.setLookAndFeel(nullptr);
+        programViewport.setLookAndFeel(nullptr);
+    }
+
+    void show(const BrowserBank& initial, const BrowserProgram* sounding, bool banksOnly = false) {
+        bank = &initial;
         current = sounding;
-        selectBank(initial);
+        if (sounding) algorithm = sounding->algorithm;
+        bankOnly = banksOnly;
+        bankTab.setVisible(!bankOnly);
+        algorithmTab.setVisible(!bankOnly);
+        programViewport.setVisible(!bankOnly);
+        refreshLists(true);
         setVisible(true);
         toFront(true);
         if (isShowing()) grabKeyboardFocus();
     }
 
+    std::function<void(bool, bool)> onVisibility;
+
 private:
-    static constexpr int x = 43, y = 93, width = 412, height = 238;
+    juce::Rectangle<int> sheet() const { return bankOnly ? juce::Rectangle<int>{3, 73, 142, 175}
+                                                        : juce::Rectangle<int>{152, 73, 362, 235}; }
+
+    bool showsAlgorithms() const { return !bankOnly && byAlgorithm; }
+
+    void visibilityChanged() override {
+        if (onVisibility) onVisibility(isVisible(), bankOnly);
+    }
 
     void paint(juce::Graphics& g) override {
-        const juce::Rectangle<float> sheet{static_cast<float>(x), static_cast<float>(y),
-                                          static_cast<float>(width), static_cast<float>(height)};
-        g.setColour(paper);
-        g.fillRoundedRectangle(sheet, 3.0f);
-        g.setColour(rule);
-        g.drawRoundedRectangle(sheet, 3.0f, 1.0f);
-        g.fillRect(x + 169, y + 9, 1, height - 18);
-        g.setFont(font(13, true));
-        g.drawText("BANK", juce::Rectangle<int>{x + 7, y + 3, 150, 21}, Justification::centredLeft);
-        g.drawText("PROGRAM", juce::Rectangle<int>{x + 179, y + 3, width - 185, 21}, Justification::centredLeft);
+        const auto bounds = sheet();
+        if (!bankOnly) {
+            g.setColour(palette.ink);
+            g.fillRect(bounds.translated(gap, gap));
+        }
+        box(g, bounds, palette.panel, palette.rule);
+        if (bankOnly) return;
+        auto header = bounds.reduced(4).removeFromTop(cellHeight);
+        header.removeFromLeft(152);
+        box(g, header, palette.panel, palette.rule);
+        g.setColour(palette.cyan);
+        text(g, "PROGRAM", header.reduced(gap + 1, 0), Justification::centredLeft);
     }
 
-    void resized() override {
-        bankViewport.setBounds(x + 6, y + 25, 158, height - 31);
-        const auto bankWidth = bankViewport.getMaximumVisibleWidth();
-        bankList.setSize(bankWidth, static_cast<int>(bankRows.size()) * 20);
-        for (int i = 0; i < static_cast<int>(bankRows.size()); ++i)
-            bankRows[i].setBounds(0, i * 20, bankWidth, 20);
-        algorithms.setBounds(x + width - 122, y + 4, 115, 20);
-        for (int i = 0; i < static_cast<int>(programRows.size()); ++i)
-            programRows[i].setBounds(x + 178, y + 25 + i * 20, width - 184, 20);
-    }
+    void resized() override { layoutLists(); }
 
     void mouseDown(const juce::MouseEvent& event) override {
-        if (!juce::Rectangle<int>{x, y, width, height}.contains(event.getPosition())) setVisible(false);
+        if (!sheet().contains(event.getPosition())) setVisible(false);
     }
 
     bool keyPressed(const juce::KeyPress& key) override {
@@ -268,159 +249,310 @@ private:
         return true;
     }
 
-    void selectBank(const BrowserBank& selection) {
-        bank = &selection;
-        const auto selectedY = static_cast<int>(bank - browserBanks) * 20;
-        const auto viewY = bankViewport.getViewPositionY();
-        const auto viewHeight = bankViewport.getHeight();
-        if (selectedY < viewY || selectedY + 20 > viewY + viewHeight)
-            bankViewport.setViewPosition(0, selectedY);
-        for (unsigned i = 0; i < bankRows.size(); ++i)
+    void switchMode(bool next) {
+        if (byAlgorithm == next) return;
+        byAlgorithm = next;
+        refreshLists(true);
+    }
+
+    void refreshLists(bool resetGroupScroll) {
+        const auto groupsByAlgorithm = showsAlgorithms();
+        bankTab.setToggleState(!groupsByAlgorithm, dontSendNotification);
+        algorithmTab.setToggleState(groupsByAlgorithm, dontSendNotification);
+        for (std::size_t i = 0; i < bankRows.size(); ++i) {
+            bankRows[i].setVisible(!groupsByAlgorithm);
             bankRows[i].setToggleState(bank == &browserBanks[i], dontSendNotification);
-        for (unsigned i = 0; i < programRows.size(); ++i) {
-            auto& row = programRows[i];
-            row.setVisible(i < bank->programs.size());
-            if (i >= bank->programs.size()) continue;
-            const auto& entry = bank->programs[i];
+        }
+        for (std::size_t i = 0; i < algorithmRows.size(); ++i) {
+            algorithmRows[i].setVisible(groupsByAlgorithm);
+            algorithmRows[i].setToggleState(browserLayouts[i].algorithm == algorithm, dontSendNotification);
+        }
+
+        matches.clear();
+        if (!bankOnly) {
+            if (groupsByAlgorithm) {
+                for (const auto& group : browserBanks)
+                    for (const auto& entry : group.programs)
+                        if (entry.algorithm == algorithm) matches.push_back(&entry);
+            } else if (bank) {
+                for (const auto& entry : bank->programs) matches.push_back(&entry);
+            }
+        }
+        while (programRows.size() < static_cast<int>(matches.size())) {
+            const auto index = static_cast<std::size_t>(programRows.size());
+            auto* row = programRows.add(new PanelButton);
+            row->setFace(Face::Row);
+            row->setPalette(palette);
+            row->onClick = [this, index] {
+                if (index >= matches.size()) return;
+                setVisible(false);
+                chooseProgram(*matches[index]);
+            };
+            programList.addChildComponent(row);
+        }
+        for (int i = 0; i < programRows.size(); ++i) {
+            auto& row = *programRows[i];
+            row.setVisible(i < static_cast<int>(matches.size()));
+            if (!row.isVisible()) continue;
+            const auto& entry = *matches[static_cast<std::size_t>(i)];
             row.setButtonText(juce::String::fromUTF8(entry.title));
             row.setToggleState(current == &entry, dontSendNotification);
         }
-    }
-
-    void showAlgorithms() {
-        juce::PopupMenu menu;
-        for (const auto& layout : browserLayouts) {
-            juce::PopupMenu programs;
-            for (const auto& group : browserBanks)
-                for (const auto& entry : group.programs)
-                    if (entry.algorithm == layout.algorithm)
-                        programs.addItem(entry.number, juce::String::fromUTF8(entry.title), true, current == &entry);
-            menu.addSubMenu(layout.name, programs);
+        layoutLists();
+        if (resetGroupScroll) {
+            if (groupsByAlgorithm) scrollToActive(groupViewport, algorithmRows);
+            else scrollToActive(groupViewport, bankRows);
         }
-        const auto options = juce::PopupMenu::Options{}.withTargetComponent(&algorithms).withParentComponent(this);
-        menu.showMenuAsync(options, [safe = juce::Component::SafePointer<ProgramPicker>(this)](int result) {
-            if (safe == nullptr || result == 0) return;
-            for (const auto& group : browserBanks) {
-                const auto entry = std::find_if(group.programs.begin(), group.programs.end(),
-                                                [result](const auto& program) { return program.number == result; });
-                if (entry == group.programs.end()) continue;
-                safe->setVisible(false);
-                safe->chooseProgram(*entry);
-                return;
-            }
-        });
+        const auto active = std::find(matches.begin(), matches.end(), current);
+        programViewport.setViewPosition(0, active == matches.end() ? 0
+            : std::max(0, static_cast<int>(active - matches.begin() + 1) * rowStep - programViewport.getHeight()));
+        repaint();
     }
 
+    template<class Rows>
+    static void scrollToActive(juce::Viewport& view, const Rows& rows) {
+        const auto active = std::find_if(rows.begin(), rows.end(), [](const auto& row) { return row.getToggleState(); });
+        const auto y = active == rows.end() ? 0
+                     : std::max(0, static_cast<int>(active - rows.begin() + 1) * rowStep - view.getHeight());
+        view.setViewPosition(0, y);
+    }
+
+    void layoutLists() {
+        auto body = sheet().reduced(4);
+        juce::Rectangle<int> header;
+        if (!bankOnly) {
+            header = body.removeFromTop(cellHeight);
+            body.removeFromTop(gap);
+        }
+        auto categories = body.removeFromLeft(bankOnly ? body.getWidth() : 149);
+        groupViewport.setBounds(categories);
+        body.removeFromLeft(bankOnly ? 0 : gap);
+        programViewport.setBounds(body);
+        if (!bankOnly) {
+            bankTab.setBounds(header.removeFromLeft(73));
+            header.removeFromLeft(gap);
+            algorithmTab.setBounds(header.removeFromLeft(73));
+        }
+        const auto groups = static_cast<int>(showsAlgorithms() ? algorithmRows.size() : bankRows.size());
+        const auto groupWidth = categories.getWidth() - (groups * rowStep > categories.getHeight() ? 6 : 0);
+        groupList.setSize(groupWidth, groups * rowStep);
+        for (std::size_t i = 0; i < bankRows.size(); ++i)
+            bankRows[i].setBounds(0, static_cast<int>(i) * rowStep, groupWidth, cellHeight);
+        for (std::size_t i = 0; i < algorithmRows.size(); ++i)
+            algorithmRows[i].setBounds(0, static_cast<int>(i) * rowStep, groupWidth, cellHeight);
+        const auto programs = static_cast<int>(matches.size());
+        const auto programWidth = body.getWidth() - (programs * rowStep > body.getHeight() ? 6 : 0);
+        programList.setSize(programWidth, programs * rowStep);
+        for (int i = 0; i < programs; ++i)
+            programRows[i]->setBounds(0, i * rowStep, programWidth, cellHeight);
+    }
+
+    static constexpr int rowStep = cellHeight + gap;
+    const Palette& palette;
     std::function<void(const BrowserBank&)> previewBank;
     std::function<void(const BrowserProgram&)> chooseProgram;
     const BrowserProgram* current = nullptr;
     const BrowserBank* bank = nullptr;
-    juce::Component bankList;
-    juce::Viewport bankViewport;
-    PanelButton algorithms;
+    unsigned algorithm = 2;
+    bool byAlgorithm = false, bankOnly = false;
+    juce::Component groupList, programList;
+    juce::Viewport groupViewport, programViewport;
+    PanelButton bankTab, algorithmTab;
     std::array<PanelButton, std::size(browserBanks)> bankRows;
-    std::array<PanelButton, 10> programRows;
+    std::array<PanelButton, std::size(browserLayouts)> algorithmRows;
+    juce::OwnedArray<PanelButton> programRows;
+    std::vector<const BrowserProgram*> matches;
 };
 
-class FaderLook final : public juce::LookAndFeel_V4 {
+class CompactMenu final : public juce::Component {
 public:
-    int getSliderThumbRadius(juce::Slider&) override { return 7; }
+    struct Item {
+        juce::String label;
+        std::function<void()> action;
+        bool selected = false;
+        bool stayOpen = false;
+        juce::String trailing;
+    };
 
-    void drawLinearSlider(juce::Graphics& g, int x, int y, int width, int height,
-                          float position, float, float, juce::Slider::SliderStyle, juce::Slider& slider) override {
-        const float center = static_cast<float>(x) + static_cast<float>(width) / 2.0f;
-        g.setColour(ink.withAlpha(slider.isEnabled() ? .8f : .35f));
-        g.fillRoundedRectangle(center - 2.0f, static_cast<float>(y) - 6.0f,
-                               4.0f, static_cast<float>(height) + 12.0f, 1.0f);
-        const juce::Rectangle<float> cap{center - 19.0f, position - 6.0f, 38.0f, 12.0f};
-        g.setColour(paper);
-        g.fillRoundedRectangle(cap, 1.0f);
-        g.setColour(ink.withAlpha(slider.isEnabled() ? 1.0f : .4f));
-        g.drawRoundedRectangle(cap, 1.0f, 1.6f);
+    explicit CompactMenu(Look& look) : p(look.colours) {
+        setWantsKeyboardFocus(true);
+        view.setLookAndFeel(&look);
+        view.setScrollBarsShown(true, false);
+        view.setScrollBarThickness(6);
+        view.setViewedComponent(&rows, false);
+        addAndMakeVisible(view);
     }
+
+    ~CompactMenu() override { view.setLookAndFeel(nullptr); }
+
+    static int heightFor(int count) { return count * (cellHeight + gap) - gap + 8; }
+
+    void show(PanelButton& opener, juce::Rectangle<int> bounds, std::vector<Item> items,
+              bool shadow = true, Face rowFace = Face::Row) {
+        if (isVisible() && anchor == &opener) { dismiss(); return; }
+        dismiss(false);
+        anchor = &opener;
+        anchor->setOpen(true);
+        sheet = bounds;
+        dropShadow = shadow;
+        entries = std::move(items);
+        view.setBounds(sheet.reduced(4));
+        const int contentHeight = heightFor(static_cast<int>(entries.size())) - 8;
+        const int width = view.getWidth() - (contentHeight > view.getHeight() ? 6 : 0);
+        rows.setSize(width, contentHeight);
+        while (buttons.size() < static_cast<int>(entries.size())) {
+            const auto index = static_cast<std::size_t>(buttons.size());
+            auto* row = buttons.add(new PanelButton);
+            row->setPalette(p);
+            row->onClick = [this, index] {
+                if (index >= entries.size()) return;
+                const auto action = entries[index].action;
+                if (!action) return;
+                if (!entries[index].stayOpen) dismiss();
+                action();
+            };
+            rows.addChildComponent(row);
+        }
+        for (int i = 0; i < buttons.size(); ++i) {
+            auto* row = buttons[i];
+            row->setVisible(i < static_cast<int>(entries.size()));
+            if (!row->isVisible()) continue;
+            const auto& item = entries[static_cast<std::size_t>(i)];
+            row->setFace(item.action ? rowFace : Face::Heading);
+            row->setEnabled(static_cast<bool>(item.action));
+            row->setButtonText(item.label);
+            row->setTrailingText(item.trailing);
+            row->setToggleState(item.selected, dontSendNotification);
+            row->setBounds(0, i * (cellHeight + gap), width, cellHeight);
+        }
+        setName(opener.getTitle().isNotEmpty() ? opener.getTitle() : opener.getButtonText());
+        view.setViewPosition(0, 0);
+        setVisible(true);
+        toFront(true);
+        if (isShowing()) grabKeyboardFocus();
+    }
+
+    void setSelected(int index, bool selected) {
+        if (auto* button = buttons[index]) button->setToggleState(selected, dontSendNotification);
+    }
+
+    void dismiss(bool returnFocus = true) {
+        auto* opener = std::exchange(anchor, nullptr);
+        if (!opener) return;
+        opener->setOpen(false);
+        setVisible(false);
+        if (returnFocus && opener->isShowing()) opener->grabKeyboardFocus();
+    }
+
+private:
+    void paint(juce::Graphics& g) override {
+        if (dropShadow) {
+            g.setColour(p.ink);
+            g.fillRect(sheet.translated(gap, gap));
+        }
+        box(g, sheet, p.panel, p.rule);
+    }
+    void mouseDown(const juce::MouseEvent& e) override {
+        if (!sheet.contains(e.getPosition())) dismiss();
+    }
+    bool keyPressed(const juce::KeyPress& key) override {
+        if (key.isKeyCode(juce::KeyPress::escapeKey)) { dismiss(); return true; }
+        return false;
+    }
+
+    const Palette& p;
+    PanelButton* anchor = nullptr;
+    juce::Rectangle<int> sheet;
+    bool dropShadow = true;
+    juce::Component rows;
+    juce::Viewport view;
+    juce::OwnedArray<PanelButton> buttons;
+    std::vector<Item> entries;
 };
 
 class Panel final : public juce::Component, private juce::MultiTimer {
 public:
     Panel(lex480::EditorBackend& au, juce::Component& host, std::function<void(lex480::EditorSize)> resize)
-        : unit(au), viewport(host), requestSize(std::move(resize)),
-          picker([this](const BrowserBank& group) { browse = &group; refreshKeys(); },
+        : unit(au), viewport(host), requestSize(std::move(resize)), menu(skin),
+          picker(skin, [this](const BrowserBank& group) { browse = &group; refreshKeys(); },
                  [this](const BrowserProgram& entry) { load(entry); }) {
-        const auto keyFont = font(22, true);
-        const auto controlFont = font(16, true);
-        const auto screenFont = font(25, true, true);
-        setName("480 LARC");
-        label(heading, "lex480-heading", "verb86", {32, 14, 84, 33}, font(25, true));
-        label(scaleText, "lex480-scale", "75%", {155, 20, 51, 22}, controlFont, Justification::centred);
-        label(mixText, "lex480-mix-label", "DRY / WET", {348, 20, 91, 22}, controlFont, Justification::centred);
-        label(detail, "lex480-detail", "", {44, 96, 667, 28}, font(22, true, true), Justification::centredLeft, paper);
-        label(pageText, "lex480-page", "", {521, 70, 162, 28}, font(22, true, true), Justification::centred, paper);
+        setName("verb86");
+        setWantsKeyboardFocus(true);
+        button(setup, "lex480-setup", "SETUP", {7, 7, 68, cellHeight}, Face::Menu, [this] { showSetup(); });
+        label(scaleText, "lex480-scale", "75%", {184, 7, 38, cellHeight}, Justification::centred);
+        label(mixText, "lex480-mix-label", "DRY / WET", {254, 7, 78, cellHeight}, Justification::centred);
+        label(detail, "lex480-detail", "", detailBounds.reduced(4, 1));
+        label(detailReadout, "lex480-detail-value", "", {}, Justification::centredRight, skin.colours.cyan);
 
-        button(smaller, "lex480-scale-down", juce::String::fromUTF8("−"), {122, 17, 29, 26}, Face::Key, controlFont, [this] { changeZoom(-1); });
-        button(bigger, "lex480-scale-up", "+", {210, 17, 29, 26}, Face::Key, controlFont, [this] { changeZoom(1); });
+        button(smaller, "lex480-scale-down", juce::String::fromUTF8("−"), {155, 7, 26, cellHeight}, Face::Step,
+               [this] { changeZoom(-1); });
+        button(bigger, "lex480-scale-up", "+", {225, 7, 26, cellHeight}, Face::Step, [this] { changeZoom(1); });
         smaller.setTitle("Zoom Out");
         bigger.setTitle("Zoom In");
-        button(romInput, "lex480-rom", "LOAD ROM", {251, 17, 81, 26}, Face::Key, font(14, true), [this] { chooseRom(); });
+        button(romInput, "lex480-rom", "LOAD ROM", {78, 7, 74, cellHeight}, Face::Menu, [this] { showRom(); });
         romInput.setTitle("Import Lexicon 480L V4.10 ROM");
-        button(drier, "lex480-drier", juce::String::fromUTF8("−"), {448, 17, 30, 26}, Face::Key, controlFont, [this] {
+        button(drier, "lex480-drier", juce::String::fromUTF8("−"), {335, 7, 26, cellHeight}, Face::Step, [this] {
             if (state.wetMix > 0) setWetMix(state.wetMix - 1);
         });
         drier.setTitle("Decrease Global Wet");
-        label(wet, "lex480-wet-percent", "", {485, 17, 96, 26}, controlFont, Justification::centred, paper);
+        label(wet, "lex480-wet-percent", "", {364, 7, 66, cellHeight}, Justification::centred);
         wet.setTitle("Global Dry/Wet");
         wet.setInterceptsMouseClicks(true, true);
-        wet.setColour(juce::Label::backgroundColourId, screen);
-        wet.setColour(juce::Label::backgroundWhenEditingColourId, screen);
-        wet.setColour(juce::Label::textWhenEditingColourId, paper);
+        wet.setColour(juce::Label::backgroundWhenEditingColourId, skin.colours.teal);
+        wet.setColour(juce::Label::textWhenEditingColourId, skin.colours.paper);
         wet.changed = [this](unsigned value) { setWetMix(value); };
-        button(wetter, "lex480-wetter", "+", {588, 17, 30, 26}, Face::Key, controlFont, [this] {
+        button(wetter, "lex480-wetter", "+", {433, 7, 26, cellHeight}, Face::Step, [this] {
             if (state.wetMix < larc::fullWet) setWetMix(state.wetMix + 1);
         });
         wetter.setTitle("Increase Global Wet");
-        button(kill, "lex480-kill", "Algorithm Kill Dry", {631, 17, 117, 26}, Face::Key, font(13, true), [this] {
+        button(kill, "lex480-kill", "KILL DRY", {462, 7, 83, cellHeight}, Face::Key, [this] {
             unit.killDry(!state.killDry);
             refresh();
         });
-        kill.setTitle("Selected Algorithm Kill Dry");
+        kill.setTitle("Global Dry/Wet Kill Dry");
 
-        button(program, "lex480-program", "", {43, 60, 416, 32}, Face::ScreenLabel, screenFont, [this] { showPrograms(); });
+        button(program, "lex480-program", "", {152, 44, 181, cellHeight}, Face::Program, [this] { showPrograms(); });
         program.setTitle("Bank and Program");
-        button(bank, "lex480-bank", "", {34, 147, 389, 37}, Face::Caption, font(25, true), [this] { showBanks(); });
+        button(bank, "lex480-bank", "", {7, 44, railControlWidth, cellHeight}, Face::Bank, [this] { showBanks(); });
         bank.setTitle("Bank");
-        button(cfg, "lex480-cfg", "Single", {34, 190, 154, 34}, Face::Key, controlFont, [this] { showConfigurations(); });
-        cfg.setTitle("Configuration");
+        button(cfg, "lex480-cfg", "SINGLE", {7, 193, railControlWidth, cellHeight}, Face::Route, [this] { showConfigurations(); });
+        cfg.setTitle("Configuration and Monitor");
+
         for (unsigned i = 0; i < machines.size(); ++i) {
             const auto name = i == 0 ? "A" : "B";
             button(machines[i], juce::String("lex480-mach-") + (i == 0 ? "a" : "b"), name,
-                   {196 + static_cast<int>(i) * 51, 190, 45, 34}, Face::Machine, keyFont,
+                   {7 + static_cast<int>(i) * 69, 222, i == 0 ? 66 : 65, cellHeight}, Face::Key,
                    [this, i] { selectMachine(i); });
             machines[i].setTitle(juce::String("Edit Machine ") + name);
         }
-        button(monitor, "lex480-monitor", "Main", {300, 190, 123, 34}, Face::TwoLineKey, font(15, true),
-               [this] { showMonitoring(); });
-        button(previous, "lex480-page-back", juce::String::fromUTF8("‹"), {471, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(-1); });
-        previous.setTitle("Previous Page");
-        button(next, "lex480-page-next", juce::String::fromUTF8("›"), {692, 66, 41, 30}, Face::ScreenKey, screenFont, [this] { changePage(1); });
-        next.setTitle("Next Page");
-
+        for (unsigned i = 0; i < pageKeys.size(); ++i) {
+            const auto number = juce::String(i + 1);
+            button(pageKeys[i], "lex480-page-" + number, "P" + number, {}, Face::Key,
+                   [this, i] { selectPage(static_cast<int>(i)); });
+            pageKeys[i].setTitle("Parameter Page " + number);
+            pageKeys[i].setVisible(false);
+        }
         for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
             const auto digit = (i + 1) % 10;
+            const auto start = pixel((railControlWidth + gap) * (i % 5) / 5.0);
+            const auto end = pixel((railControlWidth + gap) * (i % 5 + 1) / 5.0);
             button(keys[i], "lex480-digit-" + juce::String(digit), juce::String(digit),
-                   {446 + i % 5 * 61, 147 + i / 5 * 38, 54, 32}, Face::Key, keyFont,
+                   {7 + start, 104 + i / 5 * 29, end - start - gap, cellHeight}, Face::Key,
                    [this, digit] { loadDigit(static_cast<unsigned>(digit)); });
         }
         for (int i = 0; i < static_cast<int>(sliders.size()); ++i) {
-            const auto x = 33 + i * 122;
+            const auto x = faderLeft + i * (faderWidth + gap);
             const auto suffix = juce::String(i);
-            const auto select = [this, i] { selectControl(i); };
-            button(names[i], "lex480-name-" + suffix, "", {x - 10, 249, 116, 41}, Face::TwoLineKey, font(16, true), select);
-            button(values[i], "lex480-value-" + suffix, "", {x, 457, 96, 33}, Face::Readout, font(20, true, true), select);
+            button(names[i], "lex480-name-" + suffix, "", {x, faderTop, faderWidth, cellHeight}, Face::Parameter,
+                   [this, i] { selectControl(i, false); });
+            button(values[i], "lex480-value-" + suffix, "", {x, faderValueY, faderWidth, cellHeight}, Face::Parameter,
+                   [this, i] { selectControl(i, true); });
 
             auto& slider = sliders[i];
             slider.setComponentID("lex480-fader-" + suffix);
             slider.setSliderStyle(juce::Slider::LinearVertical);
             slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-            slider.setLookAndFeel(&faderLook);
+            slider.setLookAndFeel(&skin);
             slider.onDragStart = [this, i] { drag = i; discardedDrag = -1; };
             slider.onValueChange = [this, i] { changeFader(i); };
             slider.onDragEnd = [this, i] {
@@ -432,10 +564,26 @@ public:
                     changeFader(i);
                 }
             };
-            slider.setBounds(x + 23, 298, 50, 152);
+            slider.setBounds(x, faderTop + cellHeight + gap, faderWidth, faderHeight);
             addAndMakeVisible(slider);
         }
+        picker.onVisibility = [this](bool visible, bool banksOnly) {
+            bank.setOpen(visible && banksOnly);
+            program.setOpen(visible && !banksOnly);
+        };
+        valueInput.setFont(font());
+        valueInput.setJustification(Justification::centred);
+        valueInput.setColour(juce::TextEditor::backgroundColourId, skin.colours.cyan);
+        valueInput.setColour(juce::TextEditor::textColourId, skin.colours.ink);
+        valueInput.setColour(juce::TextEditor::outlineColourId, skin.colours.paper);
+        valueInput.setColour(juce::TextEditor::focusedOutlineColourId, skin.colours.paper);
+        valueInput.onReturnKey = [this] { finishValueInput(true); };
+        valueInput.onEscapeKey = [this] { finishValueInput(false); };
+        valueInput.onFocusLost = [this] { finishValueInput(true); };
+        addChildComponent(valueInput);
         setSize(panelWidth, panelHeight);
+        menu.setBounds(getLocalBounds());
+        addChildComponent(menu);
         picker.setBounds(getLocalBounds());
         addChildComponent(picker);
         refresh();
@@ -456,9 +604,12 @@ public:
             stopTimer(Poll);
             stopTimer(KeepAlive);
             picker.setVisible(false);
+            menu.dismiss(false);
             cancelEdit();
         }
     }
+
+    juce::Colour background() const { return skin.colours.ink; }
 
     void displayScale(float scale) {
         scaleText.setText(juce::String(std::lround(100.0f * scale)) + "%", dontSendNotification);
@@ -470,33 +621,287 @@ private:
     enum { Poll = 1, Edit, KeepAlive };
 
     void label(juce::Label& component, const char* id, const char* title,
-               juce::Rectangle<int> bounds, juce::Font type,
-               Justification alignment = Justification::centredLeft, juce::Colour color = ink) {
+               juce::Rectangle<int> bounds, Justification alignment = Justification::centredLeft,
+               juce::Colour colour = colourPalette.paper) {
         component.setComponentID(id);
-        setupLabel(component, type, color, alignment);
+        component.setLookAndFeel(&skin);
+        setupLabel(component, font(), colour, alignment);
         component.setText(title, dontSendNotification);
         component.setBounds(bounds);
         addAndMakeVisible(component);
     }
 
     void button(PanelButton& component, const juce::String& id, const juce::String& title,
-                juce::Rectangle<int> bounds, Face face, juce::Font type, std::function<void()> action) {
+                juce::Rectangle<int> bounds, Face face, std::function<void()> action) {
         component.setComponentID(id);
         component.setButtonText(title);
-        component.style(face, type);
+        component.setFace(face);
+        component.setPalette(skin.colours);
         component.setBounds(bounds);
         component.onClick = std::move(action);
         addAndMakeVisible(component);
     }
 
+    bool keyPressed(const juce::KeyPress& key) override {
+        if (picker.isVisible() || menu.isVisible() || valueInput.isVisible()) return false;
+        if (key.isKeyCode(juce::KeyPress::pageUpKey) || key.isKeyCode(juce::KeyPress::pageDownKey)) {
+            if (layout && !layout->pages.empty()) {
+                const auto count = static_cast<int>(layout->pages.size());
+                selectPage((page + count + (key.isKeyCode(juce::KeyPress::pageUpKey) ? -1 : 1)) % count);
+            }
+            return true;
+        }
+        const auto digit = key.getTextCharacter();
+        if (digit < '0' || digit > '9' || key.getModifiers().isAnyModifierKeyDown()) return false;
+        loadDigit(static_cast<unsigned>(digit - '0'));
+        return true;
+    }
+
     void paint(juce::Graphics& g) override {
-        g.fillAll(paper);
-        g.setColour(screen);
-        g.fillRoundedRectangle(24.0f, 52.0f, 720.0f, 81.0f, 3.0f);
-        g.setColour(rule);
-        g.drawRect(10, 10, 748, 492);
-        g.fillRect(11, 233, 746, 1);
-        g.fillRect(434, 147, 1, 77);
+        const auto& p = skin.colours;
+        g.fillAll(p.ink);
+        box(g, {3, 3, 546, 34}, p.ink, p.rule);
+        box(g, {3, 40, 142, 370}, p.rail, p.rule);
+        box(g, {148, 40, 401, 370}, p.panel, p.rule);
+        box(g, scaleText.getBounds(), p.panel, p.rule);
+        box(g, mixText.getBounds(), p.panel, p.rule);
+        box(g, wet.getBounds(), p.teal, p.rule);
+        box(g, detailBounds, p.slate, p.rule);
+        g.setColour(p.slate);
+        g.fillRect(7, 76, railControlWidth, 1);
+        g.fillRect(7, 165, railControlWidth, 1);
+        g.setColour(p.steel);
+        g.fillRect(7, 257, railControlWidth, 1);
+        g.setColour(p.cyan);
+        text(g, "PROGRAM", {10, 83, 128, 18}, Justification::centredLeft);
+        text(g, "ROUTING", {10, 172, 128, 18}, Justification::centredLeft);
+        text(g, "PARAMS", {10, 267, 128, 18}, Justification::centredLeft);
+        paintWordmark(g, 14, 332, p, monochrome);
+        paintPlot(g);
+    }
+
+    void line(juce::Graphics& g, int x, int y, int w, int h, juce::Colour colour) const {
+        g.setColour(colour);
+        g.fillRect(x, y, w, h);
+    }
+
+    static double gainOf(const juce::String& value) {
+        const auto label = value.removeCharacters(" ");
+        if (label.equalsIgnoreCase("FULLUP")) return 1.0;
+        if (label.containsIgnoreCase("OFF") || !label.containsAnyOf("0123456789")) return 0.0;
+        return std::pow(10.0, label.getDoubleValue() / 20.0);
+    }
+
+    void paintPlot(juce::Graphics& g) const {
+        const auto& p = skin.colours;
+        box(g, plotBounds, p.ink, p.rule);
+        if (!layout) return;
+        auto inner = plotBounds.reduced(1);
+        auto legend = inner.removeFromTop(cellHeight);
+        g.setColour(p.panel);
+        g.fillRect(legend);
+        line(g, legend.getX(), legend.getBottom() - 1, legend.getWidth(), 1, p.rule);
+        const auto algorithm = layout->algorithm;
+        const auto context = displayContext();
+        if (algorithm == 3) {
+            paintDelays(g, legend, inner, context);
+        } else if (algorithm == 2 || algorithm == 6 || algorithm == 0x67 || algorithm == 0x68) {
+            paintReverb(g, legend, inner, context, algorithm);
+        } else {
+            g.setColour(p.paper);
+            text(g, "PARAMETER POSITIONS", legend, Justification::centred);
+            plotGrid(g, inner, p);
+            const auto baseline = inner.getBottom() - 8;
+            line(g, inner.getX(), baseline, inner.getWidth(), 1, p.baseline);
+            const auto width = inner.getWidth() / 6.0;
+            const auto barWidth = pixel(width * .64);
+            for (std::size_t i = 0; i < shownFaders.size(); ++i) {
+                const auto id = shownFaders[i].id;
+                if (id == larc::invalid) continue;
+                const auto ratio = std::clamp(state.words[id] / static_cast<double>(std::max(1u, larc::controls[id].last)), 0.0, 1.0);
+                const auto h = std::max(1.0, inner.getHeight() * .58 * ratio);
+                line(g, inner.getX() + pixel((i + .5) * width - barWidth / 2.0), pixel(baseline - h),
+                     barWidth, pixel(h), static_cast<int>(i) == focus ? p.lavender : p.mint);
+            }
+        }
+    }
+
+    void paintReverb(juce::Graphics& g, juce::Rectangle<int> legend, juce::Rectangle<int> area,
+                     larc::DisplayContext context, unsigned algorithm) const {
+        const auto& p = skin.colours;
+        const bool random = algorithm == 0x67;
+        const bool ambience = algorithm == 0x68;
+        const auto earlyLabel = legend.removeFromLeft(pixel(.39 * legend.getWidth())).reduced(gap, 0);
+        g.setColour(p.lavender);
+        text(g, "EARLY REFLECTIONS", earlyLabel, Justification::centredLeft);
+        g.setColour(p.mint);
+        text(g, "REVERB TAIL", legend, Justification::centred);
+        const auto axis = area.removeFromBottom(16);
+        const auto baseline = area.getBottom() - 8;
+        const auto normalized = [&](unsigned id) {
+            return std::clamp(state.words[id] / static_cast<double>(std::max(1u, larc::controls[id].last)), 0.0, 1.0);
+        };
+        const auto room = normalized(ambience ? 72u : random ? 49u : 45u);
+        const auto diffusion = normalized(ambience ? 74u : random ? 55u : 17u);
+        const auto preDelay = textFor(ambience ? 78u : random ? 51u : 0u, context).getDoubleValue();
+        const auto time = textFor(ambience ? 70u : random ? 46u : larc::rtMid, context);
+        const bool continues = time.startsWithIgnoreCase("INF");
+        const auto decay = continues ? 8000.0 : 1000.0 * std::max(.01, time.getDoubleValue());
+        const auto shape = ambience ? 0u : static_cast<unsigned>(state.words[random ? 47u : 4u]);
+        const auto spread = ambience ? 0.0 : textFor(random ? 48u : larc::spread, context).getDoubleValue();
+        auto onset = reverbOnset(shape, spread);
+        const auto decayEnd = preDelay + (ambience ? 50 * room : onset.back().first) + decay;
+        const auto earlyMs = ambience ? 40 + 160 * room : 0;
+        const auto peak = (65.0 + (room - .9) * 19.0) * (ambience ? normalized(71) : 1.0)
+                        * area.getHeight() / 126.0;
+
+        struct Echo { double time{}; int height{}; int x{}; };
+        std::array<Echo, 6> echoes{};
+        auto last = std::max(decayEnd, preDelay + earlyMs);
+        if (!ambience && layout->pages.size() >= 4) {
+            const unsigned count = algorithm == 6 ? 2 : random ? 4 : 6;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto level = layout->pages[2][i].id;
+                const auto delay = layout->pages[3][i].id;
+                if (level == larc::invalid || delay == larc::invalid) continue;
+                const auto gain = gainOf(textFor(level, context));
+                if (gain <= 0) continue;
+                echoes[i].time = textFor(delay, context).getDoubleValue();
+                echoes[i].height = std::max(1, pixel(.72 * area.getHeight() * std::sqrt(gain)));
+                last = std::max(last, echoes[i].time);
+            }
+        }
+        const retro::TimeScale scale(last, 1000);
+        const auto xAt = [&](double ms) { return scale.xAt(ms, area.getWidth()); };
+        const auto start = xAt(preDelay);
+        for (auto& [ms, level] : onset) ms = xAt(preDelay + ms);
+
+        plotGrid(g, area, p);
+        {
+            juce::Graphics::ScopedSaveState clip(g);
+            g.reduceClipRegion(area);
+            paintTail(g, area, onset, continues ? area.getWidth() : xAt(decayEnd) + 1, peak, diffusion, continues, p.mint);
+            if (ambience) {
+                const auto length = xAt(preDelay + earlyMs) - start;
+                const auto earlyPeak = (32 + 22 * diffusion) * area.getHeight() / 126.0;
+                for (int x = 0; x < length && start + x < area.getWidth(); x += 4) {
+                    const auto t = 1.0 - x / static_cast<double>(length);
+                    const auto h = pixel(earlyPeak * t * t);
+                    if (h > 0) line(g, area.getX() + start + x, baseline - h, std::min(4, length - x), h, p.lavender);
+                }
+            } else {
+                for (auto& echo : echoes) echo.x = xAt(echo.time);
+                for (std::size_t i = 0; i < echoes.size(); ++i) {
+                    const auto echo = echoes[i];
+                    if (echo.height <= 0) continue;
+                    int count = 0, earlier = 0;
+                    for (std::size_t j = 0; j < echoes.size(); ++j) {
+                        if (echoes[j].height <= 0 || echoes[j].x != echo.x) continue;
+                        ++count;
+                        earlier += j < i;
+                    }
+                    const int w = count == 1 ? 3 : 2;
+                    line(g, area.getX() + echo.x + earlier * (w + 1), baseline - echo.height, w, echo.height, p.lavender);
+                }
+            }
+        }
+        drawTimeAxis(g, axis, scale, p);
+    }
+
+    void paintDelays(juce::Graphics& g, juce::Rectangle<int> legend, juce::Rectangle<int> area,
+                     larc::DisplayContext context) const {
+        const auto& p = skin.colours;
+        struct Tap { double time, gain, amount, pan; };
+        std::array<Tap, 4> taps{};
+        double duration = 12.0;
+        const auto columnWidth = legend.getWidth() / 4.0;
+        for (std::size_t i = 0; i < taps.size(); ++i) {
+            const auto& c = delayControls[i];
+            const auto panLabel = c.pan == larc::invalid ? juce::String{} : textFor(c.pan, context);
+            const auto pan = c.pan == larc::invalid ? static_cast<double>(c.input) : panLabel.equalsIgnoreCase("LEFT") ? 0.0
+                : panLabel.equalsIgnoreCase("RIGHT") ? 1.0 : std::clamp(panLabel.getDoubleValue() / 100.0, 0.0, 1.0);
+            const auto gain = gainOf(textFor(c.level, context));
+            const auto feedback = textFor(c.feedback, context).removeCharacters(" ").getDoubleValue();
+            const auto scaled = std::min(16363u, state.words[c.delay] * (state.words[44] + 50u) / 100u);
+            const auto delay = (scaled * 832u / 100u) / 100.0 + state.words[42 + c.input] / 48.0;
+            taps[i] = {delay, gain, feedback / 100.0, pan};
+            duration = std::max(duration, delay);
+            const auto x = legend.getX() + pixel(i * columnWidth);
+            if (i > 0) line(g, x, legend.getY(), 1, legend.getHeight(), p.slate);
+            const auto amount = pixel(feedback);
+            auto caption = "DL" + juce::String(i + 1) + " ";
+            if (amount > 0) caption += "+";
+            if (amount < 0) caption += juce::String::fromUTF8("−");
+            g.setColour(p.taps[i]);
+            text(g, caption + juce::String(std::abs(amount)) + "%", {x, legend.getY(), pixel((i + 1) * columnWidth) - pixel(i * columnWidth), cellHeight},
+                 Justification::centred);
+        }
+
+        struct Pulse { unsigned channel, source; double time, gain; };
+        struct Hit { double time{}, gain{}, feedbackGain{}, position{}; };
+        constexpr unsigned noSource = 4;
+        std::array<Pulse, 64> pulses{}, returned{};
+        pulses[0] = {0, noSource, 0, 1};
+        pulses[1] = {1, noSource, 0, 1};
+        std::array<std::array<std::array<Hit, 2>, 4>, 5> hits{};
+        std::size_t pulseCount = 2;
+        for (std::size_t pass = 0; pass < hits.size() && pulseCount; ++pass) {
+            std::size_t returnedCount = 0;
+            for (std::size_t i = 0; i < pulseCount; ++i) {
+                const auto& pulse = pulses[i];
+                for (unsigned t = 0; t < taps.size(); ++t) {
+                    const auto& c = delayControls[t];
+                    if (pulse.channel != c.input) continue;
+                    const auto& tap = taps[t];
+                    const auto time = pulse.time + tap.time;
+                    const auto source = pulse.source == noSource ? t : pulse.source;
+                    const auto gain = std::abs(pulse.gain) * tap.gain;
+                    auto& hit = hits[pass][source][c.input];
+                    if ((gain > hit.gain || (gain == hit.gain && time < hit.time)) && (pass == 0 || gain >= .035))
+                        hit = {time, gain, std::abs(pulse.gain), pass == 0 ? tap.pan : static_cast<double>(pulse.channel)};
+                    const auto feedback = pulse.gain * tap.amount;
+                    if (pass + 1 < hits.size() && tap.time > 0 && std::abs(feedback) >= .035 && returnedCount < returned.size())
+                        returned[returnedCount++] = {c.returnTo, source, time, feedback};
+                }
+            }
+            pulses = returned;
+            pulseCount = returnedCount;
+        }
+        for (const auto& pass : hits)
+            for (const auto& tap : pass)
+                for (const auto& hit : tap)
+                    if (hit.gain > 0) duration = std::max(duration, hit.time);
+        constexpr int panTop = 11, timeStart = 27, timeEnd = 9;
+        const retro::TimeScale scale(duration, 12);
+        const auto axis = area.removeFromBottom(16);
+        plotGrid(g, area, p);
+        const auto center = area.getHeight() / 2;
+        const auto centerY = area.getY() + center;
+        line(g, area.getX() + timeStart, centerY, area.getWidth() - timeStart - timeEnd, 1, p.steel);
+
+        juce::Graphics::ScopedSaveState save(g);
+        for (int pass = static_cast<int>(hits.size()) - 1; pass >= 0; --pass) {
+            for (std::size_t i = 0; i < taps.size(); ++i) {
+                for (const auto& hit : hits[static_cast<std::size_t>(pass)][i]) {
+                    if (hit.gain <= 0) continue;
+                    const auto x = area.getX() + scale.xAt(hit.time, area.getWidth(), timeStart, timeEnd);
+                    const auto gain = std::clamp(pass == 0 ? hit.gain : hit.feedbackGain, 0.0, 1.0);
+                    const auto repeatHeight = std::max(1, pixel((center - panTop) * gain));
+                    const auto panBottom = area.getHeight() - 1 - panTop;
+                    const auto y = pass == 0 ? pixel(panBottom - (panBottom - panTop) * hit.position)
+                        : center + (hit.position == 0 ? repeatHeight : -repeatHeight);
+                    const auto w = pixel(pass == 0 ? 7 + 6 * std::sqrt(gain) : 2 + 4 * std::sqrt(gain));
+                    line(g, pixel(x - w / 2.0), area.getY() + (y == center ? center - 5 : std::min(y, center)),
+                         w, y == center ? 10 : std::abs(y - center) + 1, p.taps[i]);
+                }
+            }
+        }
+        for (const auto& [label, y] : {std::pair{"R", panTop}, std::pair{"C", center},
+                                      std::pair{"L", area.getHeight() - panTop - 1}}) {
+            g.setColour(y == center ? p.paper : p.rule);
+            text(g, label, {area.getX() + 6, area.getY() + y - 6, 8, lineHeight}, Justification::centredLeft);
+        }
+        drawTimeAxis(g, axis, scale, p, timeStart, timeEnd);
     }
 
     void timerCallback(int id) override {
@@ -532,16 +937,60 @@ private:
     }
 
     void showPrograms() {
+        menu.dismiss(false);
         picker.show(*browse, current);
     }
 
-    static constexpr std::array configurations{"Single", "Stereo Split", "Mono Split", "Cascade"};
+    void showSetup() {
+        picker.setVisible(false);
+        menu.show(setup, {setup.getX(), setup.getBottom() + gap, 86, CompactMenu::heightFor(1)},
+            {{"MONOCHROME", [this] { changePalette(); }, monochrome, true}});
+    }
+
+    void changePalette() {
+        monochrome = !monochrome;
+        skin.colours = monochrome ? monoPalette : colourPalette;
+        const auto& p = skin.colours;
+        for (auto* label : {&scaleText, &mixText, &detail, static_cast<juce::Label*>(&wet)})
+            label->setColour(juce::Label::textColourId, p.paper);
+        detailReadout.setColour(juce::Label::textColourId, p.cyan);
+        wet.setColour(juce::Label::backgroundWhenEditingColourId, p.teal);
+        wet.setColour(juce::Label::textWhenEditingColourId, p.paper);
+        valueInput.setColour(juce::TextEditor::backgroundColourId, p.cyan);
+        valueInput.setColour(juce::TextEditor::textColourId, p.ink);
+        valueInput.setColour(juce::TextEditor::outlineColourId, p.paper);
+        valueInput.setColour(juce::TextEditor::focusedOutlineColourId, p.paper);
+        for (std::size_t i = 0; i < shownFaders.size(); ++i) {
+            const auto colour = faderColour(shownFaders[i].id);
+            names[i].setTint(colour);
+            values[i].setTint(colour);
+            sliders[i].setColour(juce::Slider::thumbColourId, colour);
+        }
+        menu.setSelected(0, monochrome);
+        viewport.repaint();
+        repaint();
+    }
+
+    void showRom() {
+        if (!state.romReady) { chooseRom(); return; }
+        picker.setVisible(false);
+        menu.show(romInput, {romInput.getX(), romInput.getBottom() + gap, 164, CompactMenu::heightFor(3)},
+            {{"ROM 4.10", {}},
+             {juce::String(static_cast<int>(std::accumulate(std::begin(browserBanks), std::end(browserBanks), std::size_t{},
+                 [](std::size_t count, const BrowserBank& bank) { return count + bank.programs.size(); }))) + " FACTORY PROGRAMS", {}},
+             {"LOAD ROM", [this] { chooseRom(); }}});
+    }
+
+
+    static constexpr std::array configurations{"SINGLE", "STEREO SPLIT", "MONO SPLIT", "CASCADE A > B", "CASCADE A < B"};
 
     static juce::String outputLabel(lex480::Configuration mode, lex480::Monitor output) {
-        if (output == lex480::Monitor::Mix) return "Main + Aux";
+        if (output == lex480::Monitor::Mix) return "MAIN + AUX";
+        if (mode == lex480::Configuration::CascadeReverse)
+            return juce::String::fromUTF8(output == lex480::Monitor::Aux ? "AUX · B" : "MAIN · A < B");
         if (mode == lex480::Configuration::Cascade)
-            return juce::String::fromUTF8(output == lex480::Monitor::Aux ? "Aux · A" : "Main · A → B");
-        return juce::String::fromUTF8(output == lex480::Monitor::Aux ? "Aux · B" : "Main · A");
+            return juce::String::fromUTF8(output == lex480::Monitor::Aux ? "AUX · A" : "MAIN · A > B");
+        return juce::String::fromUTF8(output == lex480::Monitor::Aux ? "AUX · B" : "MAIN · A");
     }
 
     void changeRouting(lex480::Routing route) {
@@ -560,59 +1009,46 @@ private:
     }
 
     void showConfigurations() {
-        juce::PopupMenu menu;
+        picker.setVisible(false);
+        std::vector<CompactMenu::Item> rows;
         const auto currentMode = std::max(1u, static_cast<unsigned>(state.route.mode));
-        for (unsigned i = 0; i < configurations.size(); ++i)
-            menu.addItem(i + 1, configurations[i], true, currentMode == i + 1);
-        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&cfg).withParentComponent(&viewport),
-                           [safe = juce::Component::SafePointer<Panel>(this)](int result) {
-            if (!safe || !result) return;
-            auto route = safe->state.route;
-            const auto mode = static_cast<lex480::Configuration>(result);
-            if (route.mode == mode) return;
-            route.mode = mode;
-            route.focus = lex480::dual(mode) ? safe->state.machine : 0;
-            if (mode == lex480::Configuration::Cascade ||
-                (!lex480::split(mode) && route.monitor == lex480::Monitor::Mix))
-                route.monitor = lex480::Monitor::Main;
-            safe->changeRouting(route);
-        });
-    }
-
-    void showMonitoring() {
-        juce::PopupMenu menu;
-        const unsigned count = lex480::split(state.route.mode) ? 3 : 2;
-        for (unsigned i = 0; i < count; ++i)
-            menu.addItem(i + 1, outputLabel(state.route.mode, static_cast<lex480::Monitor>(i)), true,
-                         static_cast<unsigned>(state.route.monitor) == i);
-        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&monitor).withParentComponent(&viewport),
-                           [safe = juce::Component::SafePointer<Panel>(this)](int result) {
-            if (!safe || !result) return;
-            auto route = safe->state.route;
-            route.monitor = static_cast<lex480::Monitor>(result - 1);
-            safe->changeRouting(route);
-        });
+        for (unsigned i = 0; i < configurations.size(); ++i) {
+            rows.push_back({configurations[i], [this, i] {
+                auto route = state.route;
+                const auto mode = static_cast<lex480::Configuration>(i + 1);
+                if (route.mode == mode) return;
+                route.mode = mode;
+                route.focus = lex480::dual(mode) ? state.machine : 0;
+                if (lex480::cascaded(mode) ||
+                    (!lex480::split(mode) && route.monitor == lex480::Monitor::Mix))
+                    route.monitor = lex480::Monitor::Main;
+                changeRouting(route);
+            }, currentMode == i + 1});
+        }
+        if (lex480::dual(state.route.mode) && !state.separateAux) {
+            rows.push_back({"MONITOR", {}});
+            const auto count = lex480::split(state.route.mode) ? 3u : 2u;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto output = static_cast<lex480::Monitor>(i);
+                rows.push_back({outputLabel(state.route.mode, output), [this, output] {
+                    auto route = state.route;
+                    if (!lex480::dual(route.mode) || state.separateAux) return;
+                    route.monitor = output;
+                    changeRouting(route);
+                }, state.route.monitor == output});
+            }
+        }
+        const int y = cfg.getBottom() + gap;
+        menu.show(cfg, {cfg.getX(), y, cfg.getWidth(), railBottom - y}, std::move(rows), false);
     }
 
     void showBanks() {
-        juce::PopupMenu menu;
-        for (const auto& group : browserBanks)
-            menu.addItem(static_cast<int>(group.number), juce::String::fromUTF8(group.title), true, browse == &group);
-        const auto options = juce::PopupMenu::Options{}.withTargetComponent(&bank).withParentComponent(&viewport);
-        menu.showMenuAsync(options, [safe = juce::Component::SafePointer<Panel>(this)](int result) {
-            if (safe == nullptr || result == 0) return;
-            const auto group = std::find_if(std::begin(browserBanks), std::end(browserBanks),
-                                            [result](const auto& entry) { return entry.number == result; });
-            if (group == std::end(browserBanks)) return;
-            safe->browse = group;
-            safe->refreshKeys();
-        });
+        menu.dismiss(false);
+        picker.show(*browse, current, true);
     }
 
     void refreshKeys() {
-        const auto title = juce::String::fromUTF8(browse->title);
-        bank.setButtonText("BANK " + title.upToFirstOccurrenceOf(" ", false, false) + juce::String::fromUTF8(" · ") +
-                           title.fromFirstOccurrenceOf(" ", false, false));
+        bank.setButtonText(bankLabel(*browse));
         for (unsigned i = 0; i < keys.size(); ++i) {
             const auto digit = (i + 1) % 10;
             const auto found = std::find_if(browse->programs.begin(), browse->programs.end(),
@@ -625,7 +1061,7 @@ private:
     void load(const BrowserProgram& entry) {
         cancelEdit();
         if (!unit.preset(entry.number))
-            detail.setText("PROGRAM LOAD FAILED", dontSendNotification);
+            showDetail("PROGRAM LOAD FAILED");
         else refresh();
     }
 
@@ -658,52 +1094,152 @@ private:
     }
 
     juce::String actionName() const {
-        return layout->algorithm == 0x12 ? "Synchronize" : "Play Doppler";
+        return layout->algorithm == 0x12 ? "Play Sync" : "Play Doppler";
     }
 
-    void changePage(int delta) {
-        if (!layout) return;
+    void selectPage(int next) {
+        if (!layout || next == page || !juce::isPositiveAndBelow(next, static_cast<int>(layout->pages.size()))) return;
         cancelEdit();
-        const auto count = static_cast<int>(layout->pages.size());
-        page = (page + count + delta) % count;
+        page = next;
         machinePages[state.machine] = page;
         configurePage();
         refresh();
     }
 
+    bool groupedMode(unsigned id) const { return id == 56 && layout && layout->algorithm == 0x67; }
+
+    unsigned choiceCount(unsigned id) const {
+        if (groupedMode(id)) return 2;
+        const auto& c = larc::controls[id];
+        const auto count = c.last + 1 + (c.factoryOnlyLabel && unit.extraPosition(id, c.last + 1));
+        return count >= 2 && count <= 4 ? count : 0;
+    }
+
+    unsigned choiceWord(unsigned id, unsigned index) const {
+        const auto& c = larc::controls[id];
+        if (groupedMode(id)) return state.words[id] % 10 + index * 10;
+        return index > c.last ? c.factoryOnlyWord : index;
+    }
+
+    unsigned selectedChoice(unsigned id) const {
+        const auto raw = state.words[id];
+        const auto& c = larc::controls[id];
+        return groupedMode(id) ? raw / 10u : raw == c.factoryOnlyWord ? c.last + 1 : raw;
+    }
+
+    juce::String choiceLabel(unsigned id, unsigned index, bool compact = false) const {
+        switch (id) {
+        case 56: if (groupedMode(id)) return index ? (compact ? "FX" : "EFFECTS") : (compact ? "REV" : "REVERB"); break;
+        case 159: case 197: case 201: case 221: case 222: case 242: return index ? "ON" : "OFF";
+        case 179: return index ? (compact ? "POS" : "POSITIVE (1)") : (compact ? "NORM" : "NORMAL (0)");
+        case 186: return index ? "MONO" : compact ? "STER" : "STEREO";
+        case 203: return index ? "ZOOM" : compact ? "NORM" : "NORMAL";
+        case 223: case 240: {
+            constexpr std::array labels{"NORM", "FLIP", "SWAP", "FLIP + SWAP"};
+            constexpr std::array shortLabels{"NORM", "FLIP", "SWAP", "F+S"};
+            return compact ? shortLabels[index] : labels[index];
+        }
+        case 226: {
+            constexpr std::array labels{"RESET", "HOLD/MANUAL", "AUTO NULL"};
+            constexpr std::array shortLabels{"RESET", "HOLD", "AUTO"};
+            return compact ? shortLabels[index] : labels[index];
+        }
+        }
+        return textFor(id, displayContext(), choiceWord(id, index));
+    }
+
+    juce::String caption(const PageFader& item) const {
+        switch (item.id) {
+        case 0: return "PRE-DELAY";
+        case 3: return "RT MID";
+        case 4: return "SHAPE";
+        case 5: return "SPREAD";
+        case 13: return "HF CUTOFF";
+        case 45: return "SIZE";
+        case 56: if (groupedMode(item.id)) return "REV MODE"; break;
+        case 159: return "DIFF";
+        case 179: return "REFL SIGNS";
+        case 186: return "CH MODE";
+        case 197: return "MIRROR L";
+        case 201: return "MIRROR R";
+        case 203: return "PLAY TYPE";
+        case 221: return "11 US DLY";
+        case 222: return "DE-EMP";
+        case 223: case 240: return "FLIP SWAP";
+        case 226: return "DC CUT";
+        case 242: return "NOISE SHAPE";
+        }
+        return *item.shortName ? juce::String::fromUTF8(item.shortName) : parameterName(item.id).toUpperCase();
+    }
+
+    juce::Colour faderColour(unsigned id) const {
+        if (layout && layout->algorithm == 3) {
+            for (std::size_t i = 0; i < delayControls.size(); ++i) {
+                const auto& tap = delayControls[i];
+                if (id == tap.delay || id == tap.level || id == tap.feedback || id == tap.pan) return skin.colours.taps[i];
+            }
+        }
+        return skin.colours.cyan;
+    }
+
     void configurePage() {
+        shownFaders.fill(PageFader{});
         const auto& faders = layout->pages[page];
+        std::copy_if(faders.begin(), faders.end(), shownFaders.begin(),
+                     [](const auto& entry) { return entry.actionTitle || entry.id != larc::invalid; });
+        configured = true;
         focus = 0;
-        detail.setText("", dontSendNotification);
-        pageText.setText("PAGE " + juce::String(page + 1) + " / " + juce::String(layout->pages.size()), dontSendNotification);
-        for (unsigned i = 0; i < faders.size(); ++i) {
-            const auto id = faders[i].id;
+        showDetail("");
+        const auto count = std::min(static_cast<int>(pageKeys.size()), static_cast<int>(layout->pages.size()));
+        for (int i = 0; i < static_cast<int>(pageKeys.size()); ++i) {
+            auto& key = pageKeys[i];
+            key.setVisible(i < count);
+            if (i >= count) continue;
+            const auto span = railControlWidth + gap;
+            const auto x = pixel(span * i / static_cast<double>(count));
+            key.setBounds(7 + x, pageRowY, pixel(span * (i + 1) / static_cast<double>(count)) - x - gap, cellHeight);
+            key.setToggleState(i == page, dontSendNotification);
+        }
+        for (std::size_t i = 0; i < shownFaders.size(); ++i) {
+            const auto& entry = shownFaders[i];
+            const auto id = entry.id;
             const bool available = id != larc::invalid;
-            names[i].setVisible(available || faders[i].actionTitle);
+            names[i].setVisible(available || entry.actionTitle);
             values[i].setVisible(available);
-            sliders[i].setVisible(available);
-            if (faders[i].actionTitle) {
-                names[i].setButtonText(actionName());
+            if (entry.actionTitle) {
+                names[i].setButtonText(layout->algorithm == 0x12 ? "SNC" : "PLAY");
                 names[i].setTitle(actionName());
                 names[i].setTooltip(actionName());
+                names[i].setTint(skin.colours.cyan);
             }
+            const auto count = available ? choiceCount(id) : 0;
+            sliders[i].setVisible(available && count == 0);
+            values[i].setFace(count ? Face::Choice : Face::Parameter);
+            values[i].setOpen(false);
             if (!available) continue;
             const auto& control = larc::controls[id];
             const auto name = parameterName(id);
-            names[i].setButtonText(name);
+            const auto colour = faderColour(id);
+            names[i].setButtonText(caption(entry));
             names[i].setTitle(name);
             names[i].setTooltip(name);
             names[i].setEnabled(true);
-            sliders[i].setTitle(name);
+            names[i].setTint(colour);
+            values[i].setTint(colour);
+            values[i].setBounds(faderLeft + static_cast<int>(i) * (faderWidth + gap),
+                                count ? faderTop + cellHeight + gap : faderValueY, faderWidth, cellHeight);
             values[i].setTitle(name);
+            sliders[i].setTitle(name);
+            sliders[i].setColour(juce::Slider::thumbColourId, colour);
             const bool extra = control.factoryOnlyLabel && unit.extraPosition(id, control.last + 1);
             sliders[i].setRange(0, control.last + extra, 1);
         }
     }
 
-    void selectControl(int index) {
+    void selectControl(int index, bool readout) {
         if (!layout) return;
-        if (layout->pages[page][index].actionTitle) {
+        const auto& entry = shownFaders[index];
+        if (entry.actionTitle && !readout) {
             if (pending != larc::invalid) flushEdit();
             lex480::EditorState snapshot{};
             if (!readState(snapshot) || !samePreset(snapshot)) return;
@@ -711,11 +1247,81 @@ private:
         }
         focus = index;
         updateControls();
+        if (entry.id == larc::invalid || !values[index].isEnabled()) return;
+        if (choiceCount(entry.id)) showChoices(index, readout);
+        else if (readout) startValueInput(index);
     }
 
-    juce::String textFor(unsigned id, larc::DisplayContext context) const {
+    void showChoices(int index, bool) {
+        const auto id = shownFaders[index].id;
+        const auto count = choiceCount(id);
+        const auto currentChoice = selectedChoice(id);
+        const auto opened = state;
+        std::vector<CompactMenu::Item> rows{{parameterName(id).toUpperCase(), {}}};
+        for (unsigned i = 0; i < count; ++i) {
+            constexpr std::array channels{"+L, +R", "+L, −R", "+R, +L", "−R, +L"};
+            const auto trailing = (id == 223 || id == 240) && i < channels.size()
+                ? juce::String::fromUTF8(channels[i]) : juce::String{};
+            rows.push_back({choiceLabel(id, i), [this, opened, id, index, i] {
+                lex480::EditorState snapshot{};
+                if (shownFaders[index].id != id || !readState(snapshot) || !samePreset(opened) || !samePreset(snapshot)) return;
+                state.words[id] = static_cast<std::uint16_t>(choiceWord(id, i));
+                pending = id;
+                flushEdit();
+            }, i == currentChoice, false, trailing});
+        }
+        constexpr int width = 184;
+        const auto height = CompactMenu::heightFor(static_cast<int>(rows.size()));
+        auto& value = values[index];
+        const auto x = index >= 3 ? value.getRight() - width : value.getX();
+        const auto below = value.getBottom() + gap;
+        const auto y = below + height > getHeight() ? names[index].getY() - height - gap : below;
+        menu.show(value, {x, y, width, height}, std::move(rows), true, Face::Option);
+    }
+
+    void startValueInput(int index) {
+        const auto id = shownFaders[index].id;
+        if (id == larc::invalid) return;
+        editing = id;
+        valueInput.setTitle(parameterName(id));
+        valueInput.setText(values[index].getButtonText(), false);
+        valueInput.setBounds(values[index].getBounds());
+        valueInput.setVisible(true);
+        valueInput.toFront(true);
+        if (valueInput.isShowing()) {
+            valueInput.grabKeyboardFocus();
+            valueInput.selectAll();
+        }
+    }
+
+    void finishValueInput(bool commit) {
+        const auto id = std::exchange(editing, larc::invalid);
+        if (id == larc::invalid) return;
+        const auto input = valueInput.getText().trim().toUpperCase();
+        valueInput.setVisible(false);
+        if (!commit || input.isEmpty()) return;
+        lex480::EditorState snapshot{};
+        if (!readState(snapshot) || !samePreset(snapshot)) return;
+        const auto& c = larc::controls[id];
+        auto raw = larc::wordFromLabel(id, input.toRawUTF8(), displayWord(id, snapshot.words[id]), displayContext());
+        if (raw == larc::invalid && c.unit == larc::milliseconds && larc::parseMilliseconds(input.toRawUTF8()) != larc::invalid
+            && c.scale != larc::Scale::Index && c.scale != larc::Scale::Delay)
+            raw = larc::parameterWord(id, input.getFloatValue());
+        if (raw == larc::invalid) {
+            showDetail("VALUE OUT OF RANGE");
+            return;
+        }
+        if (raw != snapshot.words[id]) {
+            state.words[id] = static_cast<std::uint16_t>(raw);
+            pending = id;
+            flushEdit();
+        }
+    }
+
+    juce::String textFor(unsigned id, larc::DisplayContext context, unsigned raw = larc::invalid) const {
         char buffer[32];
-        juce::String text = larc::label(id, state.words[id], context, buffer);
+        const auto word = displayWord(id, raw == larc::invalid ? state.words[id] : raw);
+        juce::String text = larc::label(id, word, context, buffer);
         if (text.endsWith(" SEC")) return text.dropLastCharacters(4).fromLastOccurrenceOf(" ", false, false) + " s";
         if (text.endsWith(" METERS")) return text.dropLastCharacters(7) + " m";
         if (text.endsWith(" KHZ")) return text.dropLastCharacters(4) + " kHz";
@@ -738,22 +1344,15 @@ private:
         state = snapshot;
         updateMix();
         const auto mode = state.route.mode;
-        const auto selectedOutput = mode == lex480::Configuration::Cascade && state.route.monitor == lex480::Monitor::Mix
+        const auto selectedOutput = lex480::cascaded(mode) && state.route.monitor == lex480::Monitor::Mix
             ? lex480::Monitor::Main : state.route.monitor;
-        cfg.setButtonText(mode == lex480::Configuration::Cascade ? juce::String::fromUTF8("Cascade A → B") :
-                          configurations[std::max(1u, static_cast<unsigned>(mode)) - 1]);
+        cfg.setButtonText(configurations[std::max(1u, static_cast<unsigned>(mode)) - 1]);
         for (unsigned i = 0; i < machines.size(); ++i) {
             machines[i].setToggleState(state.machine == i, dontSendNotification);
             machines[i].setEnabled(lex480::dual(mode) || state.machine == i);
         }
-        monitor.setEnabled(lex480::dual(mode) && !state.separateAux);
-        if (!lex480::dual(mode))
-            monitor.setButtonText(juce::String::fromUTF8(state.machine == 0 ? "Main · A" : "Main · B"));
-        else if (state.separateAux)
-            monitor.setButtonText(outputLabel(mode, lex480::Monitor::Main) + "\n" + outputLabel(mode, lex480::Monitor::Aux));
-        else
-            monitor.setButtonText(outputLabel(mode, selectedOutput));
-        monitor.setTitle(monitor.getButtonText());
+        cfg.setTooltip(state.separateAux ? outputLabel(mode, lex480::Monitor::Main) + " / " + outputLabel(mode, lex480::Monitor::Aux)
+                                         : outputLabel(mode, selectedOutput));
         if (viewedPrograms[state.machine] != state.preset) {
             viewedPrograms[state.machine] = state.preset;
             machinePages[state.machine] = 0;
@@ -771,11 +1370,12 @@ private:
             if (!current) return;
             for (const auto& entry : browserLayouts)
                 if (entry.algorithm == current->algorithm) { layout = &entry; break; }
-            program.setButtonText(juce::String::fromUTF8(current->title) + juce::String::fromUTF8("  ▾"));
+            program.setButtonText(juce::String::fromUTF8(current->title));
+            program.setTooltip(program.getButtonText());
             refreshKeys();
         }
         if (!layout) return;
-        if (moved || pageText.getText().isEmpty()) configurePage();
+        if (moved || !configured) configurePage();
         updateControls();
     }
 
@@ -783,21 +1383,15 @@ private:
         lex480::EditorState snapshot{};
         if (!readState(snapshot)) return;
         if (drag >= 0) {
-            if (samePreset(snapshot) && state.killDry == snapshot.killDry) {
-                const auto id = layout->pages[page][drag].id;
+            if (samePreset(snapshot)) {
+                const auto id = shownFaders[drag].id;
                 snapshot.words[id] = state.words[id];
             } else cancelEdit();
         }
         present(snapshot);
     }
 
-    void updateControls() {
-        if (!layout) return;
-        const auto mix = mixID(*layout);
-        const bool hasMix = layout->algorithm == 3 || mix != larc::invalid;
-        const bool killed = hasMix && state.killDry != 0;
-        kill.setEnabled(hasMix);
-        kill.setToggleState(killed, dontSendNotification);
+    larc::DisplayContext displayContext() const {
         larc::DisplayContext context{state.words[larc::dco], state.words[larc::master], state.words[45]};
 #ifdef LEX480_EXTENDED_REVERBS
         context.randomSize = state.words[larc::randomSizeID];
@@ -827,36 +1421,63 @@ private:
 #ifdef LEX480_PARAMETRIC_EQ
         larc::populateEqContext(context, layout->algorithm, [&](unsigned id) { return state.words[id]; });
 #endif
-        const auto& faders = layout->pages[page];
+        return context;
+    }
+
+    void showDetail(const juce::String& name, const juce::String& value = {}) {
+        auto available = detailBounds.reduced(gap + 1, 1);
+        const auto valueWidth = std::min(7 * value.length(), pixel(.52 * available.getWidth()));
+        detailReadout.setBounds(available.removeFromRight(valueWidth));
+        if (valueWidth > 0) available.removeFromRight(gap);
+        detail.setBounds(available);
+        detail.setText(name, dontSendNotification);
+        detailReadout.setText(value, dontSendNotification);
+    }
+
+    void updateControls() {
+        if (!layout) return;
+        const auto mix = mixID(*layout);
+        kill.setToggleState(state.killDry != 0, dontSendNotification);
+        const auto context = displayContext();
+        const auto& faders = shownFaders;
         for (int i = 0; i < static_cast<int>(faders.size()); ++i) {
             const auto id = faders[i].id;
             if (faders[i].actionTitle) {
                 names[i].setEnabled(state.romReady != 0);
-                if (i == focus) detail.setText(actionName().toUpperCase(), dontSendNotification);
+                if (i == focus) showDetail(actionName().toUpperCase());
             }
             if (id == larc::invalid) continue;
-            const bool isDry = layout->algorithm == 3 && (id == dryIDs[0] || id == dryIDs[1]);
-            const bool overridden = killed && (id == mix || isDry);
             const auto& c = larc::controls[id];
             const auto raw = state.words[id];
-            const auto word = overridden ? (isDry ? 0 : c.last) : (raw == c.factoryOnlyWord ? c.last + 1 : raw);
-            sliders[i].setEnabled(!overridden);
+            const auto word = raw == c.factoryOnlyWord ? c.last + 1 : raw;
+            const auto count = choiceCount(id);
             sliders[i].setValue(word, dontSendNotification);
-            const auto value = id == mix ? juce::String(killed ? 100 : mixPercent(mix, raw)) + "% Wet" :
-                               overridden ? juce::String("CHAN OFF") : textFor(id, context);
+            const auto selected = selectedChoice(id);
+            const auto value = id == mix ? juce::String(mixPercent(mix, raw)) + "% WET" :
+                               count && selected < count ? choiceLabel(id, selected, true) : textFor(id, context);
             values[i].setButtonText(value);
-            if (i == focus) detail.setText(parameterName(id) + "  " + value, dontSendNotification);
+            if (i == focus) {
+                const auto fullValue = count && selected < count ? choiceLabel(id, selected) : value;
+                showDetail(parameterName(id), fullValue);
+            }
+        }
+        if (layout->algorithm != plotAlgorithm || state.words != plotWords || page != plotPage || focus != plotFocus) {
+            plotAlgorithm = layout->algorithm;
+            plotWords = state.words;
+            plotPage = page;
+            plotFocus = focus;
+            repaint(plotBounds);
         }
         using lex480::rom::Status;
         const auto romStatus = static_cast<Status>(state.romStatus);
         romInput.setButtonText(romStatus == Status::Loading ? "LOADING" : state.romReady ? "ROM 4.10" : "LOAD ROM");
         romInput.setEnabled(romStatus != Status::Loading);
         switch (romStatus) {
-        case Status::Loading: detail.setText("CHECKING ROM 4.10", dontSendNotification); break;
-        case Status::Missing: detail.setText("SELECT ORIGINAL 480L V4.10 ROM", dontSendNotification); break;
-        case Status::Invalid: detail.setText("V4.10 ROM1 TO ROM4 REQUIRED", dontSendNotification); break;
-        case Status::CacheError: detail.setText("480L PROGRAM CACHE UNAVAILABLE", dontSendNotification); break;
-        case Status::SaveError: detail.setText("COULD NOT SAVE ROM LOCATION", dontSendNotification); break;
+        case Status::Loading: showDetail("CHECKING ROM 4.10"); break;
+        case Status::Missing: showDetail("SELECT ORIGINAL 480L V4.10 ROM"); break;
+        case Status::Invalid: showDetail("V4.10 ROM1 TO ROM4 REQUIRED"); break;
+        case Status::CacheError: showDetail("480L PROGRAM CACHE UNAVAILABLE"); break;
+        case Status::SaveError: showDetail("COULD NOT SAVE ROM LOCATION"); break;
         case Status::Ready: break;
         }
     }
@@ -864,6 +1485,8 @@ private:
     void cancelEdit() {
         stopTimer(Edit);
         pending = larc::invalid;
+        editing = larc::invalid;
+        valueInput.setVisible(false);
         if (drag >= 0) discardedDrag = std::exchange(drag, -1);
     }
 
@@ -884,7 +1507,7 @@ private:
     void changeFader(int i) {
         if (!layout || i == discardedDrag) { updateControls(); return; }
         focus = i;
-        const auto id = layout->pages[page][i].id;
+        const auto id = shownFaders[i].id;
         if (id == larc::invalid) return;
         const auto& control = larc::controls[id];
         const auto step = static_cast<unsigned>(std::lround(sliders[i].getValue()));
@@ -906,18 +1529,24 @@ private:
     const BrowserProgram* current = nullptr;
     const BrowserLayout* layout = nullptr;
     lex480::EditorState state{};
-    bool hosted = false;
+    bool hosted = false, configured = false, monochrome = false;
     int page = 0, focus = 0, drag = -1, discardedDrag = -1;
-    unsigned zoom = initialZoom, pending = larc::invalid;
+    unsigned zoom = initialZoom, pending = larc::invalid, editing = larc::invalid, plotAlgorithm = larc::invalid;
+    int plotPage = -1, plotFocus = -1;
+    decltype(lex480::EditorState::words) plotWords{};
+    LarcPage shownFaders{};
     std::array<int, 2> machinePages{}, viewedPrograms{-1, -1};
-    FaderLook faderLook;
-    juce::Label heading, scaleText, mixText, detail, pageText;
+    retro::Look skin;
+    juce::Label scaleText, mixText, detail, detailReadout;
     MixReadout wet;
-    PanelButton smaller, bigger, romInput, drier, wetter, kill, program, bank, cfg, monitor, previous, next;
+    juce::TextEditor valueInput;
+    PanelButton setup, smaller, bigger, romInput, drier, wetter, kill, program, bank, cfg;
+    std::array<PanelButton, 5> pageKeys;
     std::array<PanelButton, 2> machines;
     std::array<PanelButton, 10> keys;
     std::array<PanelButton, 6> names, values;
     std::array<juce::Slider, 6> sliders;
+    CompactMenu menu;
     ProgramPicker picker;
     std::unique_ptr<juce::FileChooser> chooser;
 };
@@ -937,7 +1566,7 @@ public:
     }
 
 private:
-    void paint(juce::Graphics& g) override { g.fillAll(paper); }
+    void paint(juce::Graphics& g) override { g.fillAll(panel.background()); }
 
     void resized() override {
         const auto width = static_cast<float>(getWidth());

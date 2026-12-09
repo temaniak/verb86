@@ -42,7 +42,7 @@ int auditDualMachines(const char* binary) {
 
     const auto run = [&](lex480::Routing route, unsigned positionA, unsigned positionB, const std::vector<float>& input,
                          bool editA = false, bool twoBuses = true, bool recall = false, bool scheduled = false,
-                         unsigned wet = 100, bool previousState = false) {
+                         unsigned wet = 100, bool previousState = false, bool killDry = false) {
         ProbeInstance unit(factory, desc, false);
         DualFixture fixture{input};
         AURenderCallbackStruct callback{DualFixture::read, &fixture};
@@ -61,6 +61,8 @@ int auditDualMachines(const char* binary) {
         check(unit.setParameter(1, positionA), "Load Machine A");
         if (editA) check(unit.setParameter(2, 50.0f), "Edit A Delay 1 L");
         check(unit.setParameter(mixID, wet), "Set Global Dry/Wet");
+        const UInt32 kill = killDry;
+        check(unit.setProperty(lex480::killDryProperty, kAudioUnitScope_Global, &kill, sizeof(kill)), "Set Kill Dry");
 
         if (recall) {
             const auto savedRoute = route;
@@ -81,6 +83,9 @@ int auditDualMachines(const char* binary) {
                 saved = copy;
             }
             check(unit.setParameter(mixID, 81), "Change Dry/Wet before recall");
+            const UInt32 unkill = !kill;
+            check(unit.setProperty(lex480::killDryProperty, kAudioUnitScope_Global, &unkill, sizeof(unkill)),
+                  "Change Kill Dry before recall");
             check(unit.setParameter(1, 0), "Change A before recall");
             route.focus = 1;
             setRouting(unit, route);
@@ -100,6 +105,7 @@ int auditDualMachines(const char* binary) {
         check(unit.getProperty(lex480::editorStateProperty, &state, &size), "Read Machine A");
         requireDual(state.romReady, "Dual test requires the imported V4.10 ROM");
         requireDual(state.wetMix == (previousState ? 100u : wet), "Global Dry/Wet did not round-trip");
+        requireDual(state.killDry == kill, "Global Kill Dry did not round-trip");
         requireDual(state.machine == 0 && state.preset == (positionA == 0 ? 1 : 52), "A program selection differs");
         if (editA) {
             float delay = 0;
@@ -143,6 +149,7 @@ int auditDualMachines(const char* binary) {
                 check(unit.getProperty(lex480::editorStateProperty, &state, &size), "Read Machine B");
                 requireDual(state.machine == 1 && state.preset == (positionB == 0 ? 1 : 52),
                             "MACH did not select Machine B");
+                requireDual(state.killDry == kill, "MACH changed Global Kill Dry");
             }
             if (auxFirst) pullBus(1, frame, out.aux);
             pullBus(0, frame, out.main);
@@ -188,6 +195,9 @@ int auditDualMachines(const char* binary) {
     requireDual(reverse.main == reverseRef.main && reverse.aux == alignedHall &&
                 std::any_of(reverse.main.begin(), reverse.main.end(), [](float v) { return v != 0; }),
                 "Hall into Double Delay did not produce the chained signal");
+    const auto realReverse = run({Configuration::CascadeReverse}, 1, 0, original);
+    requireDual(realReverse.main == reverse.main && realReverse.aux == reverse.aux,
+                "B to A differs from A to B with the independent programs swapped");
     requireDual(cascade.main != reverse.main && cascade.main != aligned && cascade.main != hall.main &&
                 std::any_of(cascade.main.begin(), cascade.main.end(), [](float v) { return v != 0; }),
                 "Cascade returned a single processor or silence");
@@ -205,6 +215,17 @@ int auditDualMachines(const char* binary) {
     for (unsigned i = 0; i < dry.size(); ++i)
         requireDual(blend.main[i] == .5f * (dry[i] + cascade.main[i]) &&
                     blend.aux[i] == .5f * (dry[i] + cascade.aux[i]), "Global mix entered the cascade or changed a DSP gain");
+    const auto killed = run({Configuration::Cascade}, 1, 0, original, false, true, true, false, 50, false, true);
+    for (unsigned i = 0; i < dry.size(); ++i)
+        requireDual(killed.main[i] == .5f * cascade.main[i] && killed.aux[i] == .5f * cascade.aux[i],
+                    "Kill Dry changed the engine output or preserved external dry");
+    const auto killedWet = run({Configuration::Cascade}, 1, 0, original, false, true, false, false, 100, false, true);
+    requireDual(killedWet.main == cascade.main && killedWet.aux == cascade.aux,
+                "Kill Dry entered an algorithm at 100% Wet");
+    const auto killedDry = run({Configuration::Cascade}, 1, 0, original, false, true, false, false, 0, false, true);
+    requireDual(std::all_of(killedDry.main.begin(), killedDry.main.end(), [](float v) { return v == 0; }) &&
+                std::all_of(killedDry.aux.begin(), killedDry.aux.end(), [](float v) { return v == 0; }),
+                "Kill Dry must mute both buses at 0% Wet");
     const auto old = run({Configuration::Cascade}, 1, 0, original, false, true, true, false, 50, true);
     requireDual(old.main == cascade.main && old.aux == cascade.aux, "Older session did not restore full Wet");
 

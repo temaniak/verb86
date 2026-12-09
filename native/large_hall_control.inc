@@ -1,3 +1,4 @@
+constexpr std::uint8_t hallWcsRotation = 42;
 constexpr unsigned hallSize = 0;
 constexpr unsigned hallMix = 1;
 constexpr unsigned hallRtMid = 2;
@@ -218,9 +219,8 @@ void Controller::appendStandby(unsigned firstProcessor) {
 }
 
 void Controller::appendHallSetup() {
-    constexpr std::uint8_t rotation = 42;
     for (unsigned processor = 0; processor < slaves.size(); ++processor)
-        appendZ80(processor, 0x01, {rotation});
+        appendZ80(processor, 0x01, {hallWcsRotation});
     appendZ80(0, 0x10, {0x00, 0x1c}, 2);
     appendZ80(1, 0x10, {0x02, 0x1d}, 2);
     appendZ80(0, 0x10, {0x4c, 0x18}, 2);
@@ -358,6 +358,9 @@ void Controller::appendHallReset() {
     auto& reset = nativeCommands[nativeCommandCount++];
     reset = {};
     reset.action = Z80Command::Action::ResetHall;
+#ifdef LEX480_SMOOTH_PARAMETER_STEPS
+    parameterSmoothing.beginReset(cursor / words);
+#endif
 }
 
 void Controller::serviceSlavePeaks() {

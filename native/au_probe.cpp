@@ -417,10 +417,8 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
     }
     case lex480::routingProperty:
         return copyProperty(data, size, unit.routing.load());
-    case lex480::killDryProperty: {
-        const auto route = unit.routing.load();
-        return copyProperty(data, size, UInt32{unit.dryKilled(unit.editorMachine(route), route.mode)});
-    }
+    case lex480::killDryProperty:
+        return copyProperty(data, size, UInt32{unit.dryKilled()});
 #ifdef LEX480_EXTERNAL_ROM
     case lex480::romSourceProperty: {
         if (!data || !size || *size < sizeof(CFStringRef)) return kAudioUnitErr_InvalidPropertyValue;
@@ -442,7 +440,7 @@ OSStatus getProperty(void* instance, AudioUnitPropertyID property, AudioUnitScop
         state.machine = static_cast<std::uint8_t>(board);
         state.token = unit.bank.desired(board);
         state.preset = factory::presets[factory::Bank::index(board, state.token)].au.presetNumber;
-        state.killDry = unit.dryKilled(board, state.route.mode);
+        state.killDry = unit.dryKilled();
         state.wetMix = static_cast<std::uint8_t>(unit.wetMix.load());
 #ifdef LEX480_PITCH_FADERS
         if (Unit::isPitch(board, state.token)) state.pitchSteps = unit.pitchSteps(board, state.token);
@@ -897,13 +895,17 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
     auto& main = unit.host.renderCache[0];
     auto& aux = unit.host.renderCache[1];
 #ifdef LEX480_FACTORY_REVERBS
+    const bool killDry = unit.dryKilled();
     adoptPrograms(unit);
 #endif
 #ifdef LEX480_EXTERNAL_ROM
     if (!unit.boards[0].engine || !unit.boards[1].engine) {
         unit.scheduledCount = 0;
         for (unsigned i = 0; i < frames; ++i) {
-            const auto saved = unit.delayedDry(left[i * stride], right[i * stride], route.mode);
+            auto saved = unit.delayedDry(left[i * stride], right[i * stride], route.mode);
+#ifdef LEX480_FACTORY_REVERBS
+            if (killDry) saved = {};
+#endif
             aux[2*i] = main[2*i] = saved[0];
             aux[2*i+1] = main[2*i+1] = saved[1];
         }
@@ -917,7 +919,8 @@ OSStatus renderBuses(Unit& unit, AudioUnitRenderActionFlags flags, const AudioTi
     if (!renderAudio(unit, frames, route.mode)) return kAudioUnitErr_CannotDoInCurrentContext;
 #ifdef LEX480_FACTORY_REVERBS
     for (unsigned i = 0; i < frames; ++i) {
-        const auto result = mixOutput(unit, route, unit.host.outputCount == 2, i, left[i * stride], right[i * stride]);
+        const auto result = mixOutput(unit, route, unit.host.outputCount == 2, killDry, i,
+                                      left[i * stride], right[i * stride]);
         main[2*i] = result.main[0];
         main[2*i+1] = result.main[1];
         aux[2*i] = result.aux[0];

@@ -140,7 +140,7 @@ juce::MemoryBlock withRouting(const juce::MemoryBlock& original, lex480::Routing
             "Missing verb86 component state");
     auto* bytes = static_cast<std::uint8_t*>(payload.getData());
     const auto version = juce::ByteOrder::littleEndianInt(bytes);
-    require(version == 0x56423832 || version == 0x56423833 || version == 0x56423834,
+    require(version == 0x56423832 || version == 0x56423833 || version == 0x56423834 || version == 0x56423835,
             "Unexpected verb86 component state version");
     std::memcpy(bytes + sizeof(std::uint32_t), &route, sizeof(route));
     if (previousState && version != 0x56423832) {

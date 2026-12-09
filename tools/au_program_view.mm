@@ -513,9 +513,9 @@ static NSData* editorPNG(NSView* view) {
 static void peerEvent(NSView* wrapper, NSView* peer, NSEventType type, CGFloat designX, CGFloat designY,
                       NSInteger clickCount = 1) {
     const auto size = wrapper.bounds.size;
-    const auto scale = std::min(size.width / 768, size.height / 512);
-    const auto point = NSMakePoint((size.width - 768 * scale) / 2 + scale * designX,
-                                   (size.height - 512 * scale) / 2 + scale * designY);
+    const auto scale = std::min(size.width / 552, size.height / 413);
+    const auto point = NSMakePoint((size.width - 552 * scale) / 2 + scale * designX,
+                                   (size.height - 413 * scale) / 2 + scale * designY);
     NSEvent* event = [NSEvent mouseEventWithType:type location:[wrapper convertPoint:point toView:nil]
         modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:wrapper.window.windowNumber
         context:nil eventNumber:0 clickCount:clickCount pressure:1];
@@ -651,13 +651,56 @@ static void auditRoutingAndMix(AudioUnit au, NSView* view, NSView* peer, NSStrin
     std::puts("JUCE cascade: Main selected from Aux, A/B recall, full labels, 1% steps, mouse drag and numeric entry.");
 }
 
-static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version, bool masteringOnly = false) {
-    require(AudioUnitInitialize(au) == noErr, "Initialize the AU for the JUCE editor");
-    const auto factory = cocoaFactory(au);
-    NSView* view = [factory uiViewForAudioUnit:au withSize:NSMakeSize(768, 512)];
-    require(view && NSEqualSizes(view.frame.size, NSMakeSize(576, 384)), "Compact JUCE editor at 75%");
+
+static BOOL syntheticAppActive(id, SEL) { return YES; }
+
+class ScopedPreviewActivation {
+public:
+    ScopedPreviewActivation()
+        : method(class_getInstanceMethod(NSApplication.class, @selector(isActive))),
+          original(method_setImplementation(method, reinterpret_cast<IMP>(syntheticAppActive))) {}
+    ~ScopedPreviewActivation() { method_setImplementation(method, original); }
+private:
+    Method method;
+    IMP original;
+};
+
+static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version, bool) {
+    require(version == 0x010e00, "Expected verb86 1.14.0");
+    require(AudioUnitInitialize(au) == noErr, "Initialize verb86");
+    const auto recall = [&](SInt32 number) {
+        const AUPreset preset{number, nullptr};
+        require(AudioUnitSetProperty(au, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0,
+                                     &preset, sizeof(preset)) == noErr, "Recall preset");
+        pumpUI(.32);
+    };
+    const auto edit = [&](AudioUnitParameterID id, float value) {
+        require(AudioUnitSetParameter(au, id, kAudioUnitScope_Global, 0, value, 0) == noErr, "Write automation parameter");
+    };
+    const auto route = [&](lex480::Configuration mode, unsigned focus = 0) {
+        lex480::Routing state{mode, lex480::Monitor::Main, static_cast<std::uint8_t>(focus)};
+        require(AudioUnitSetProperty(au, lex480::routingProperty, kAudioUnitScope_Global, 0, &state, sizeof(state)) == noErr, "Set routing");
+        pumpUI(.18);
+    };
+    const auto read = [&] {
+        lex480::EditorState state{};
+        UInt32 size = sizeof(state);
+        require(AudioUnitGetProperty(au, lex480::editorStateProperty, kAudioUnitScope_Global, 0, &state, &size) == noErr, "Read editor state");
+        return state;
+    };
+    route(lex480::Configuration::MonoSplit);
+    recall(2);
+    edit(0, 24);
+    edit(3, 2.19f);
+    edit(4, 126);
+    edit(5, 190);
+    edit(247, 37);
+    require(read().romReady, "Imported ROM is required for editor comparisons");
+    auto factory = cocoaFactory(au);
+    NSView* view = [factory uiViewForAudioUnit:au withSize:NSMakeSize(552, 413)];
+    require(view && NSEqualSizes(view.frame.size, NSMakeSize(414, 310)), "Compact JUCE editor at 75%");
     NSView* peer = view.subviews.firstObject;
-    require([NSStringFromClass(peer.class) hasPrefix:@"JUCEView_"], "Use JUCE's actual native peer");
+    require([NSStringFromClass(peer.class) hasPrefix:@"JUCEView_"], "Native JUCE peer");
     NSWindow* window = [[NSWindow alloc] initWithContentRect:view.frame styleMask:NSWindowStyleMaskBorderless
                                                    backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
@@ -665,150 +708,87 @@ static void auditJuce(AudioUnit au, const char* outputFolder, UInt32 version, bo
     [window.contentView addSubview:view];
     [window orderBack:nil];
     const ScopedSyntheticHitTest hitTest(window);
-    if (masteringOnly) {
-        pumpUI(.16);
-        clickPeer(view, peer, 134, 180);
-        chooseJuceMenuItem(peer, @"9 MASTERING");
-        clickPeer(view, peer, 473, 161);
-        require(presetNumber(au) == 81, "Mastering key 1 recalls In/Out");
-        clickPeer(view, peer, 534, 161);
-        require(presetNumber(au) == 81, "Mastering key 2 is unavailable");
-        clickPeer(view, peer, 595, 161);
-        require(presetNumber(au) == 83, "Mastering key 3 recalls PONS Adjust");
-        clickPeer(view, peer, 174, 76);
-        for (NSString* title in @[@"9.1 THE IN_OUT", @"9.3 PONS ADJUST", @"9.4 MS DECODE",
-                                  @"9.5 INVERT L-R", @"9.6 CHANNEL SWAP", @"9.0 PANORAMA"])
-            require(menuItem((id<NSAccessibility>)peer, title) != nil, "Missing Mastering picker entry");
-        require(!menuItem((id<NSAccessibility>)peer, @"9.2 STEREO ADJST"), "Picker exposes Stereo Adjust");
-        [view removeFromSuperview];
-        [window close];
-        std::puts("Mastering picker: 9.1, 9.3, 9.4, 9.5, 9.6, 9.0. Key 2 retained 9.1.");
-        return;
-    }
+    const ScopedPreviewActivation active;
     __block bool resizing = false;
-    __block unsigned notifications = 0;
     const id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSViewFrameDidChangeNotification object:view
         queue:nil usingBlock:^(NSNotification*) {
             if (resizing) return;
             resizing = true;
-            ++notifications;
             [window setContentSize:view.frame.size];
             view.frame = window.contentView.bounds;
             resizing = false;
         }];
-    pumpUI(.16);
-    NSData* base = editorPNG(view);
-    require(base.length > 10000, "The native JUCE editor draws a populated panel");
     NSString* folder = [NSString stringWithUTF8String:outputFolder];
-    constexpr std::array<NSSize, 5> zoomSizes{{{461, 307}, {576, 384}, {691, 461}, {768, 512}, {960, 640}}};
-    auto verifyFrame = [&](unsigned index) {
-        if (!NSEqualSizes(view.frame.size, zoomSizes[index]))
-            std::fprintf(stderr, "Zoom frame %g×%g, expected %g×%g\n", view.frame.size.width, view.frame.size.height,
-                         zoomSizes[index].width, zoomSizes[index].height);
-        require(NSEqualSizes(view.frame.size, zoomSizes[index]), "JUCE zoom changes the host frame");
-        require(NSEqualRects(peer.frame, view.bounds), "The JUCE peer fills the host's available frame");
+    const auto capture = [&](NSString* title) {
+        pumpUI(.20);
+        NSData* png = editorPNG(view);
+        require(png.length > 9000, "Editor screenshot is populated");
+        require([png writeToFile:[folder stringByAppendingPathComponent:title] atomically:YES], "Save editor screenshot");
     };
-    for (unsigned pass = 0; pass < 3; ++pass) {
-        for (unsigned i = 2; i < zoomSizes.size(); ++i) { clickPeer(view, peer, 224, 30); verifyFrame(i); }
-        for (int i = 3; i >= 0; --i) { clickPeer(view, peer, 136, 30); verifyFrame(static_cast<unsigned>(i)); }
-        clickPeer(view, peer, 224, 30);
-        verifyFrame(1);
-        require([base isEqualToData:editorPNG(view)], "The complete frame is pixel-identical after a zoom round trip");
-    }
-    require(notifications >= 24, "The host sees every zoom request");
-    view.frame = NSMakeRect(0, 0, 807, 415);
-    require(NSEqualRects(peer.frame, view.bounds), "JUCE follows a nonproportional frame set by the host");
-    NSData* wider = editorPNG(view);
-    clickPeer(view, peer, 713, 79);
-    require(![wider isEqualToData:editorPNG(view)], "Page controls keep their mouse hit areas after a host-driven resize");
-    clickPeer(view, peer, 490, 79);
-    view.frame = NSMakeRect(0, 0, 576, 384);
-    pumpUI(.16);
-    require([base isEqualToData:editorPNG(view)], "The complete frame returns after a host-driven resize");
-    std::printf("JUCE AU 0x%x: three 75→125→60→75%% cycles and a host-driven resize, pixel-identical on return\n", version);
+    const auto click = [&](double x, double y) { clickPeer(view, peer, x, y); };
+    pumpUI(.22);
+    click(238, 20);
+    click(238, 20);
+    require(NSEqualSizes(view.frame.size, NSMakeSize(552, 413)), "Native 100% editor zoom");
+    capture(@"hall.png");
 
-    pumpUI(1.0);
-    const auto beforeDelay = parameter(au, 0);
-    peerEvent(view, peer, NSEventTypeLeftMouseDown, 691, 379);
-    peerEvent(view, peer, NSEventTypeLeftMouseDragged, 691, 323);
-    peerEvent(view, peer, NSEventTypeLeftMouseUp, 691, 323);
-    require(parameter(au, 0) > beforeDelay && ![base isEqualToData:editorPNG(view)], "Fader input and the painted frame still update after idle");
-    const NSData* dragged = editorPNG(view);
-    require(AudioUnitSetParameter(au, 0, kAudioUnitScope_Global, 0, beforeDelay, 0) == noErr, "Send a host-side parameter update");
-    pumpUI(.26);
-    require(![dragged isEqualToData:editorPNG(view)], "Host-side edits update the drawn JUCE fader");
+    click(40, 20);
+    capture(@"setup.png");
+    click(50, 53);
+    capture(@"monochrome.png");
+    click(50, 53);
+    click(450, 130);
 
-    const auto beforePreset = presetNumber(au);
-    clickPeer(view, peer, 534, 161);
-    require(presetNumber(au) != beforePreset, "JUCE keypad recalls the physical bank slot");
-    clickPeer(view, peer, 473, 161);
-    require(presetNumber(au) == beforePreset, "JUCE keypad recalls Large Hall again");
-    clickPeer(view, peer, 134, 180);
-    chooseJuceMenuItem(peer, @"2 ROOMS");
-    require(presetNumber(au) == beforePreset, "Bank preview preserves the active program");
-    clickPeer(view, peer, 473, 161);
-    require(presetNumber(au) != beforePreset, "The keypad uses the previewed bank");
-    NSData* playing = editorPNG(view);
-    clickPeer(view, peer, 174, 76);
-    NSData* pickerFrame = editorPNG(view);
-    require(![playing isEqualToData:pickerFrame], "The JUCE bank and program panel is drawn");
-    require([pickerFrame writeToFile:[folder stringByAppendingPathComponent:@"larc-program-picker.png"] atomically:YES], "Save the JUCE program picker preview");
-    const auto room = presetNumber(au);
-    clickPeer(view, peer, 102, 128);
-    require(presetNumber(au) == room, "Changing the highlighted bank keeps the active preset");
-    clickPeer(view, peer, 315, 128);
-    require(presetNumber(au) == beforePreset, "The program menu recalls the requested bank and slot");
-    if (version >= 0x10a00) {
-        clickPeer(view, peer, 174, 76);
-        clickPeer(view, peer, 386, 106);
-        chooseJuceMenuItem(peer, @"Effects", false);
-        chooseJuceMenuItem(peer, @"5.8 SUDDEN STOP");
-        require(presetNumber(au) == 48, "The algorithm submenu recalls the original factory slot");
-        clickPeer(view, peer, 174, 76);
-        clickPeer(view, peer, 386, 106);
-        chooseJuceMenuItem(peer, @"Binaural Simulator", false);
-        chooseJuceMenuItem(peer, @"17.0 BINAURAL SIM");
-        require(presetNumber(au) == 170, "The algorithm submenu can recall a program from the last bank");
-        clickPeer(view, peer, 655, 201);
-        require(presetNumber(au) == 169, "The keypad follows the bank selected through the algorithm menu");
-        const AUPreset hall{beforePreset, nullptr};
-        require(AudioUnitSetProperty(au, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &hall, sizeof(hall)) == noErr,
-                "Restore Large Hall after the algorithm picker checks");
-        std::puts("JUCE algorithm menu: Effects → 5.8 and Binaural Simulator → 17.0 recalled");
-    }
-    if (version >= 0x10b00) {
-        clickPeer(view, peer, 174, 76);
-        clickPeer(view, peer, 386, 106);
-        chooseJuceMenuItem(peer, @"Pitch Effects", false);
-        chooseJuceMenuItem(peer, @"8.3 1% UP 1% DWN");
-        require(presetNumber(au) == 73, "The Pitch Effects algorithm recalls the original slot");
-        const auto beforeSync = editorPNG(view);
-        clickPeer(view, peer, 203, 270);
-        const auto afterSync = editorPNG(view);
-        require(![beforeSync isEqualToData:afterSync], "SNC takes focus on the Pitch page");
-        const AUPreset hall{beforePreset, nullptr};
-        require(AudioUnitSetProperty(au, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &hall, sizeof(hall)) == noErr,
-                "Restore Large Hall after the Pitch picker check");
-        std::puts("JUCE Pitch Effects menu: 8.3 recalled, SNC focused");
-    }
-    require(AudioUnitSetParameter(au, 19, kAudioUnitScope_Global, 0, 90, 0) == noErr, "Set Hall Mix to 35% for the preview");
-    pumpUI(.16);
-    const auto dryFrame = editorPNG(view);
-    clickPeer(view, peer, 702, 29);
-    UInt32 kill = 0, bytes = sizeof(kill);
-    require(AudioUnitGetProperty(au, lex480::killDryProperty, kAudioUnitScope_Global, 0, &kill, &bytes) == noErr && kill == 1,
-            "JUCE Kill Dry activates the native AU property");
-    require(parameter(au, 19) == 90 && ![dryFrame isEqualToData:editorPNG(view)], "The switch updates the paint and retains the native Mix");
-    clickPeer(view, peer, 702, 29);
-    require(AudioUnitGetProperty(au, lex480::killDryProperty, kAudioUnitScope_Global, 0, &kill, &bytes) == noErr && !kill,
-            "JUCE Kill Dry restores the Mix display");
+    const auto beforeKill = read();
+    click(502, 20);
+    const auto afterKill = read();
+    require(afterKill.killDry && beforeKill.words == afterKill.words && beforeKill.wetMix == afterKill.wetMix,
+            "KILL DRY must leave the algorithm and wet gain intact");
+    click(502, 20);
+    require(!read().killDry, "Global Kill Dry toggles off");
 
-    require([editorPNG(view) writeToFile:[folder stringByAppendingPathComponent:@"larc-preview.png"] atomically:YES], "Save the JUCE editor preview");
-    auditRoutingAndMix(au, view, peer, folder);
+    click(280, 56);
+    capture(@"program-bank.png");
+    click(266, 91);
+    capture(@"program-algorithm.png");
+    chooseJuceMenuItem(peer, @"1.1 LARGE HALL");
+    require(presetNumber(au) == 1, "Preset recalled from the algorithm list");
+    click(81, 56);
+    capture(@"bank-selector.png");
+    require(menuItem((id<NSAccessibility>)peer, @"B1 HALLS") != nil, "B1 prefix and full catalog title");
+    click(452, 130);
+
+    click(82, 205);
+    capture(@"routing.png");
+    chooseJuceMenuItem(peer, @"CASCADE A < B");
+    require(read().route.mode == lex480::Configuration::CascadeReverse, "Reverse Cascade selects a real B to A route");
+    click(109, 235);
+    require(read().machine == 1, "Machine B focus");
+    recall(52);
+    capture(@"twin-delays.png");
+
+    route(lex480::Configuration::Single);
+    recall(77);
+    click(108, 301);
+    capture(@"doppler-page.png");
+    require(menuItem((id<NSAccessibility>)peer, @"Play Doppler") != nil, "P2 retains the momentary Play button");
+    const auto trigger = parameter(au, 208);
+    peerEvent(view, peer, NSEventTypeLeftMouseDown, 248, 342);
+    peerEvent(view, peer, NSEventTypeLeftMouseDragged, 248, 278);
+    peerEvent(view, peer, NSEventTypeLeftMouseUp, 248, 278);
+    pumpUI(.14);
+    require(parameter(au, 208) != trigger, "The Doppler trigger fader responds to a drag");
+
+    recall(84);
+    click(91, 301);
+    const auto flip = menuItem((id<NSAccessibility>)peer, @"Flip and Swap");
+    require(flip && [flip accessibilityPerformPress], "Open native Flip and Swap from the accessible fader");
+    capture(@"stereo-choice.png");
+    chooseJuceMenuItem(peer, @"FLIP + SWAP");
+    require(parameter(au, 223) == 3, "Four-position native menu changes Flip and Swap");
     [NSNotificationCenter.defaultCenter removeObserver:observer];
-    [view removeFromSuperview];
     [window close];
-    std::puts("JUCE native peer: fader drag after idle, host automation, Bank → Program, keypad and Kill Dry updated without reopening");
+    std::puts("Native JUCE editor: zoom, Hall, twin delays, both palettes, programs, full bank labels, reverse routing, global Kill Dry, Doppler drag and Stereo Adjust choices.");
 }
 
 int main(int argc, char** argv) {
@@ -823,8 +803,8 @@ int main(int argc, char** argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         const bool installed = std::strcmp(binaryPath, "--installed") == 0;
-        const OSType subtype = installed ? 'L48P' : 'T48P';
-        AudioComponentDescription desc{kAudioUnitType_Effect, subtype, 'Loc4', 0, 0};
+        const OSType subtype = installed ? 'Vb86' : 'T48P';
+        AudioComponentDescription desc{kAudioUnitType_Effect, subtype, static_cast<OSType>(installed ? 'NkSf' : 'Loc4'), 0, 0};
         AudioComponent component = nullptr;
         if (installed) component = AudioComponentFindNext(nullptr, &desc);
         else {

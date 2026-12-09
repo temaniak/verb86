@@ -80,7 +80,6 @@ struct Playback {
     std::atomic<unsigned> wetMix{larc::fullWet};
     std::array<std::uint8_t, maxFrames> wetByFrame{};
     WetOutputMix outputMix;
-    std::array<std::atomic<bool>, 2> machineDry{};
 #ifdef LEX480_PITCH_FADERS
     std::array<std::atomic<std::uint64_t>, 2> pitchDisplay{};
 #endif
@@ -94,7 +93,7 @@ struct Playback {
     std::array<float, 2> delayedDry(float left, float right, Configuration mode) noexcept {
         const auto first = std::exchange(dryHistory[0], {left, right});
         const auto second = std::exchange(dryHistory[1], first);
-        return mode == Configuration::Cascade ? second : first;
+        return cascaded(mode) ? second : first;
     }
 #endif
 
@@ -199,13 +198,9 @@ struct Playback {
                            controlThread, resetFactory, notify);
     }
 
-    bool dryKilled(unsigned machine, Configuration mode) const noexcept {
-        return mode == Configuration::Legacy ? killDry.load() : machineDry[machine].load();
-    }
+    bool dryKilled() const noexcept { return killDry.load(std::memory_order_relaxed); }
     void setKillDry(bool enabled) noexcept {
-        const auto route = routing.load();
-        auto& control = route.mode == Configuration::Legacy ? killDry : machineDry[editorMachine(route)];
-        control.store(enabled);
+        killDry.store(enabled, std::memory_order_relaxed);
     }
 
 #if defined(LEX480_PITCH_FADERS) || defined(LEX480_DOPPLER_FADERS)
@@ -394,7 +389,7 @@ double tailSeconds(const Unit& unit) noexcept {
     const auto mode = unit.routing.load().mode;
     if (!dual(mode)) return machineTailSeconds(unit, unit.editorMachine());
     const auto a = machineTailSeconds(unit, 0), b = machineTailSeconds(unit, 1);
-    return mode == Configuration::Cascade ? a + b : std::max(a, b);
+    return cascaded(mode) ? a + b : std::max(a, b);
 }
 
 inline std::uint32_t pcm(float sample) noexcept {
@@ -419,16 +414,11 @@ void adoptPrograms(Unit& unit) noexcept {
 using Settings = std::array<unsigned, larc::controls.size()>;
 
 template<typename Unit>
-bool renderMachine(Unit& unit, unsigned machine, Configuration mode, const Settings& settings,
+bool renderMachine(Unit& unit, unsigned machine, const Settings& settings,
                    const std::uint32_t* input, std::int32_t* out, unsigned count) {
     auto& board = unit.boards[machine];
     std::array<Lex480Edit, maxEdits> edits;
     unsigned editCount = 0;
-#ifdef LEX480_FACTORY_REVERBS
-    const bool killDry = unit.dryKilled(machine, mode);
-#else
-    (void)mode;
-#endif
     const unsigned capacity = std::min(maxEdits, lex480_controller_edit_space(board.engine));
     for (auto id : parameters) {
         if (id == program || editCount == capacity) continue;
@@ -438,13 +428,7 @@ bool renderMachine(Unit& unit, unsigned machine, Configuration mode, const Setti
 #else
         if (c.board != machine) continue;
 #endif
-        auto value = settings[id];
-#ifdef LEX480_FACTORY_REVERBS
-        if (killDry) {
-            if (larc::wetDryMix(c)) value = c.last;
-            if (c.board == 1 && c.index <= 1) value = 0;
-        }
-#endif
+        const auto value = settings[id];
         if (value != board.applied[id]) {
             edits[editCount++] = {0, c.index, value};
             board.applied[id] = value;
@@ -483,7 +467,7 @@ bool renderMachines(Unit& unit, Configuration mode, const std::array<Settings, 2
     auto* main = unit.pcmOut.data() + 2 * offset;
     auto* aux = unit.pcmAux.data() + 2 * offset;
     if (!dual(mode)) {
-        if (!renderMachine(unit, unit.active, mode, settings[unit.active], input, main, count)) return false;
+        if (!renderMachine(unit, unit.active, settings[unit.active], input, main, count)) return false;
         std::copy_n(main, 2 * count, aux);
         return true;
     }
@@ -494,13 +478,13 @@ bool renderMachines(Unit& unit, Configuration mode, const std::array<Settings, 2
         return routed;
     };
     const bool mono = mode == Configuration::MonoSplit;
-    const bool cascade = mode == Configuration::Cascade;
-    if (!renderMachine(unit, 0, mode, settings[0], mono ? monoInput(0) : input, cascade ? aux : main, count))
-        return false;
-    if (cascade) {
+    if (cascaded(mode)) {
+        const unsigned first = mode == Configuration::CascadeReverse ? 1 : 0;
+        const unsigned second = 1 - first;
+        if (!renderMachine(unit, first, settings[first], input, aux, count)) return false;
         // Keep the transfer at the engine's 18-bit PCM boundary, with no second host conversion.
         for (unsigned i = 0; i < 2 * count; ++i) routed[i] = static_cast<std::uint32_t>(aux[i]) & 0x3ffff;
-        if (!renderMachine(unit, 1, mode, settings[1], routed, main, count)) return false;
+        if (!renderMachine(unit, second, settings[second], routed, main, count)) return false;
         // The host compensates both outputs with one latency value.
         for (unsigned i = 0; i < count; ++i) {
             std::swap(aux[2*i], unit.cascadeAuxDelay[0]);
@@ -508,7 +492,8 @@ bool renderMachines(Unit& unit, Configuration mode, const std::array<Settings, 2
         }
         return true;
     }
-    return renderMachine(unit, 1, mode, settings[1], mono ? monoInput(1) : input, aux, count);
+    return renderMachine(unit, 0, settings[0], mono ? monoInput(0) : input, main, count) &&
+           renderMachine(unit, 1, settings[1], mono ? monoInput(1) : input, aux, count);
 }
 
 template<typename Unit>
@@ -599,9 +584,10 @@ struct OutputFrame {
 };
 
 template<typename Unit>
-OutputFrame mixOutput(Unit& unit, Routing route, bool hasAuxBus, unsigned index,
+OutputFrame mixOutput(Unit& unit, Routing route, bool hasAuxBus, bool killDry, unsigned index,
                       float left, float right) noexcept {
-    const auto dry = unit.delayedDry(left, right, route.mode);
+    auto dry = unit.delayedDry(left, right, route.mode);
+    if (killDry) dry = {};
     const auto wet = unit.outputMix.next(unit.wetByFrame[index]);
     if (wet == 0.0f) return {dry, dry};
     const auto blend = [wet](float direct, float effect) {

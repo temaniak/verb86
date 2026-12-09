@@ -126,12 +126,14 @@ public:
         auto* auxL = hasAux ? aux.getWritePointer(0) : nullptr;
         auto* auxR = hasAux ? aux.getWritePointer(1) : nullptr;
         const auto route = unit.routing.load();
+        const bool killDry = unit.dryKilled();
         for (int begin = 0; begin < audio.getNumSamples(); begin += fw::maxFrames) {
             const unsigned count = std::min<int>(audio.getNumSamples() - begin, fw::maxFrames);
             fw::adoptPrograms(unit);
             if (!unit.boards[0].engine || !unit.boards[1].engine) {
                 for (unsigned i = 0; i < count; ++i) {
-                    const auto saved = unit.delayedDry(left[begin+i], right[begin+i], route.mode);
+                    auto saved = unit.delayedDry(left[begin+i], right[begin+i], route.mode);
+                    if (killDry) saved = {};
                     left[begin+i] = saved[0]; right[begin+i] = saved[1];
                     if (hasAux) { auxL[begin+i] = saved[0]; auxR[begin+i] = saved[1]; }
                 }
@@ -146,7 +148,7 @@ public:
                 return;
             }
             for (unsigned i = 0; i < count; ++i) {
-                const auto mixed = fw::mixOutput(unit, route, hasAux, i, left[begin+i], right[begin+i]);
+                const auto mixed = fw::mixOutput(unit, route, hasAux, killDry, i, left[begin+i], right[begin+i]);
                 left[begin+i] = mixed.main[0];
                 right[begin+i] = mixed.main[1];
                 if (hasAux) { auxL[begin+i] = mixed.aux[0]; auxR[begin+i] = mixed.aux[1]; }
@@ -260,7 +262,7 @@ private:
         snapshot.preset = factory::presets[factory::Bank::index(machine, snapshot.token)].identity.number;
         snapshot.romStatus = static_cast<unsigned>(unit.bank.romStatus());
         snapshot.romReady = unit.bank.romReady();
-        snapshot.killDry = unit.dryKilled(machine, snapshot.route.mode);
+        snapshot.killDry = unit.dryKilled();
         snapshot.wetMix = static_cast<std::uint8_t>(unit.wetMix.load());
         if (Playback::isPitch(machine, snapshot.token)) snapshot.pitchSteps = unit.pitchSteps(machine, snapshot.token);
         for (auto id : larc::parameters)
@@ -319,11 +321,7 @@ Parameter::Parameter(Processor& p, unsigned index)
 float Parameter::getValue() const {
     if (id == actionID) return 0;
     if (id == larc::globalMix) return processor.normalized(id, processor.unit.wetMix.load());
-    if (id == killID) {
-        const auto& unit = processor.unit;
-        const auto route = unit.routing.load();
-        return unit.dryKilled(unit.editorMachine(route), route.mode) ? 1.0f : 0.0f;
-    }
+    if (id == killID) return processor.unit.dryKilled() ? 1.0f : 0.0f;
     return processor.normalized(id, processor.unit.publicWord(id));
 }
 void Parameter::setValue(float v) { processor.setNormalized(id, v); }

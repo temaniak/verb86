@@ -1,3 +1,7 @@
+#ifdef LEX480_SMOOTH_DELAY_ADDRESSES
+constexpr unsigned randomHallDecayOptimization = 19;
+#endif
+
 unsigned Controller::randomHallSize() const noexcept {
     const auto raw = static_cast<std::int16_t>(unsigned{record[16]} * 256 + record[17]);
     return static_cast<unsigned>(std::clamp<int>(raw, 0, 38));
@@ -5,7 +9,7 @@ unsigned Controller::randomHallSize() const noexcept {
 
 void Controller::appendRandomHallRouting() {
     for (unsigned processor = 0; processor < slaves.size(); ++processor)
-        appendZ80(processor, 0x01, {42});
+        appendZ80(processor, 0x01, {hallWcsRotation});
     appendZ80(0, 0x10, {0x00, 0x1c}, 2);
     appendZ80(1, 0x10, {0x02, 0x1d}, 2);
     appendZ80(0, 0x10, {0x4c, 0x18}, 2);

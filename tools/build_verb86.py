@@ -30,7 +30,8 @@ def verified_reference(reference):
     return contents, info, executable
 
 
-def build(reference, stage, juce, out, build_dir=None):
+def build(reference, stage, juce, out, build_dir=None, smooth_delay_addresses=False,
+          smooth_parameter_steps=False, arm64_profile=None, hsp_aot_dir=None):
     contents, info, _ = verified_reference(reference)
     destination = out / "verb86.component"
     if destination.exists():
@@ -42,6 +43,10 @@ def build(reference, stage, juce, out, build_dir=None):
                     "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64",
                     "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0", "-DLEX480_EXTENDED_REVERBS=ON",
                     "-DLEX480_VERB86=ON", f"-DLEX480_JUCE_SOURCE={juce}", f"-DLEX480_STAGE={stage}",
+                    f"-DLEX480_SMOOTH_DELAY_ADDRESSES={'ON' if smooth_delay_addresses else 'OFF'}",
+                    f"-DLEX480_SMOOTH_PARAMETER_STEPS={'ON' if smooth_parameter_steps else 'OFF'}",
+                    f"-DLEX480_ARM64_PROFILE={arm64_profile or ''}",
+                    f"-DLEX480_HSP_AOT_DIR={hsp_aot_dir or ''}",
                     f"-DLEX480_GENERATED={reference}", f"-DLEX480_BINARY_DIR={binary_dir}"], check=True)
     subprocess.run(["cmake", "--build", build_dir, "--parallel", "4"], check=True)
     with tempfile.TemporaryDirectory(dir=out) as name:
@@ -54,9 +59,12 @@ def build(reference, stage, juce, out, build_dir=None):
             raise ValueError("Both arm64 and x86_64 slices are required")
         subprocess.run(["strip", "-S", "-x", executable], check=True)
         shutil.copytree(contents / "Resources", target / "Resources", symlinks=True)
+        shutil.copy2(SOURCE / "native/Departure-Mono-OFL.txt", target / "Resources/Departure-Mono-OFL.txt")
         info.update(CFBundleName="verb86", CFBundleDisplayName="verb86", CFBundleExecutable="verb86",
-                    CFBundleIdentifier="com.nkstuff.verb86")
-        info["AudioComponents"][0].update(name="NK Stuff: verb86", manufacturer="NkSf", subtype="Vb86")
+                    CFBundleIdentifier="com.nkstuff.verb86", CFBundleShortVersionString="1.14.0",
+                    CFBundleVersion="1.14.0")
+        info["AudioComponents"][0].update(name="NK Stuff: verb86", manufacturer="NkSf", subtype="Vb86",
+                                         version=0x010e00)
         (target / "Info.plist").write_bytes(plistlib.dumps(info))
         subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
         subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
@@ -69,6 +77,13 @@ if __name__ == "__main__":
     for key in ("reference", "stage", "juce", "out"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--build-dir", type=Path, help="Reuse a matching local CMake build")
+    parser.add_argument("--smooth-delay-addresses", action="store_true", help="Enable smoothing for tested delay address changes in the AU")
+    parser.add_argument("--smooth-parameter-steps", action="store_true", help="Enable the experimental live-edit de-clicker")
+    parser.add_argument("--arm64-profile", type=Path, help="Use a measured LLVM profile for the arm64 slice")
+    parser.add_argument("--hsp-aot-dir", type=Path, help="Directory with the generated hsp_kernels.inc")
     args = parser.parse_args()
     print(build(*(p.resolve() for p in (args.reference, args.stage, args.juce, args.out)),
-                args.build_dir.resolve() if args.build_dir else None))
+                args.build_dir.resolve() if args.build_dir else None,
+                args.smooth_delay_addresses, args.smooth_parameter_steps,
+                args.arm64_profile.resolve() if args.arm64_profile else None,
+                args.hsp_aot_dir.resolve() if args.hsp_aot_dir else None))
