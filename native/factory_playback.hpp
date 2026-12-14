@@ -438,6 +438,10 @@ bool renderMachine(Unit& unit, unsigned machine, const Settings& settings,
     auto& board = unit.boards[machine];
     std::array<Lex480Edit, maxEdits> edits;
     unsigned editCount = 0;
+#if defined(LEX480_FACTORY_REVERBS) && (defined(LEX480_VERB86) || defined(LEX480_PORTABLE_FACTORY))
+    const auto number = factory::Bank::programNumber(factory::Bank::index(machine, board.token));
+    const bool plate = number >= 31 && number <= 35; // ROM programs 4.1–4.5.
+#endif
     const unsigned capacity = std::min(maxEdits, lex480_controller_edit_space(board.engine));
     for (auto id : board.renderFaders()) {
         if (editCount == capacity) break;
@@ -445,7 +449,15 @@ bool renderMachine(Unit& unit, unsigned machine, const Settings& settings,
 #ifndef LEX480_FACTORY_REVERBS
         if (id == program || c.board != machine) continue;
 #endif
-        const auto value = settings[id];
+        auto value = settings[id];
+#if defined(LEX480_FACTORY_REVERBS) && (defined(LEX480_VERB86) || defined(LEX480_PORTABLE_FACTORY))
+        // Both words read "ALL EFFECTS", but the 4.x Plate algorithm still
+        // passes an undelayed input component at 254. Send the true wet endpoint.
+        // Leave the stored word and the initial ROM-applied value intact so
+        // preset recall, automation and older project state retain their IDs.
+        constexpr unsigned plateMix = 19;
+        if (plate && id == plateMix && value == 254) value = 255;
+#endif
         if (value != board.applied[id]) {
             edits[editCount++] = {0, c.index, value};
             board.applied[id] = value;

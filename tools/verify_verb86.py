@@ -139,11 +139,14 @@ def compare(reference, candidate, rom, out, jobs, prime_prepared=None, frequency
                 commands = [f"0 program {i}", "0 init 0", "0 rom-read 2 1", f"0 present {p['number']}"]
                 if p["algorithm"] == 0x0b:
                     commands.append(f"{PLAY} doppler-play 1")
-                plan.write_text("\n".join(commands) + "\n")
                 outputs = []
                 routes = []
                 program_reference = corrected_bin if p["slot"] in corrected else ref_bin
-                for image in (program_reference, binary):
+                for image, raw_reference in ((program_reference, True), (binary, False)):
+                    # The plug-in routes Plate's duplicate "ALL EFFECTS" value to
+                    # the true wet endpoint; use that endpoint in the raw ROM probe.
+                    edits = ["0 set 19 255"] if raw_reference and 31 <= p["number"] <= 35 else []
+                    plan.write_text("\n".join(commands + edits) + "\n")
                     pcm = run / "out.pcm"
                     process = subprocess.run([host, "--factory-plan", image, fixture, plan, pcm, run / "time.csv",
                                               str(BLOCK)], env=env, text=True, capture_output=True)

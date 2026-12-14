@@ -68,11 +68,7 @@ class Bank {
             fallback = masteringCandidates.data();
         }
 #endif
-#ifdef LEX480_PORTABLE_FACTORY
-        const auto number = presets[index].identity.number;
-#else
-        const auto number = presets[index].au.presetNumber;
-#endif
+        const auto number = programNumber(index);
         const auto* path = paths[index].c_str();
         Lex480Controller* engine;
         const auto family = presets[index].family;
@@ -178,6 +174,13 @@ class Bank {
 
 public:
     static unsigned index(unsigned board, std::uint64_t token) { return token ? token & 255 : board; }
+    static int programNumber(unsigned position) noexcept {
+#ifdef LEX480_PORTABLE_FACTORY
+        return presets[position].identity.number;
+#else
+        return presets[position].au.presetNumber;
+#endif
+    }
     static bool hasFader(const larc::Control& control, unsigned machine, std::uint64_t token) {
         const auto& preset = presets[index(machine, token)];
         // The factory layout group distinguishes Hall and Delay,

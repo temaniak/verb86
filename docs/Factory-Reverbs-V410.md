@@ -65,6 +65,9 @@ AU показывает 24 фейдера Random Hall и 10 Ambience, включ
 | 4.4 Thin Plate | 1,59 | 1,44 | 48,91 |
 | 4.5 Fat Plate | 1,98 | 2,13 | 59,21 |
 
+
+В verb86 для банка Plate (4.1–4.5) внутренняя позиция MIX `ALL EFFECTS` передаётся контроллеру как 255. У заводского значения 254 та же надпись, но оно оставляет короткую сухую атаку перед Pre-Delay. Сохранённое значение, промежуточный MIX, внешний Dry/Wet и DSP не меняются. Тест `tools/verify_plate_mix_au.py` сравнивает заводской MIX с истинным wet-режимом на 44,1, 48 и 96 кГц, включая контроль неизменности хвоста, промежуточного MIX и программы вне банка.
+
 У Silica Beads заводской Bass Multiply ×0,2 и Crossover 4,395 кГц значительно укорачивают спад в полосе 1 кГц. В отдельном прогоне с Bass Multiply ×1,0 в той же полосе измерено 5,43 с. [Сравнение Silica Beads](../analysis/local/controller-aot-v410/factory-reverbs-v410/program-1.5.2/silica-bass-check/comparison.json) · [Заводской Fat Plate, WAV](../analysis/local/controller-aot-v410/factory-reverbs-v410/program-1.5.2/audits/4.5/factory.wav)
 
 ### Смена Size
